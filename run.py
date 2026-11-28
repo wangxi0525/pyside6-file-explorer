@@ -2,7 +2,8 @@
 run.py —— 程序入口
 
 用法:
-    python run.py# 从用户主目录启动
+    python run.py                 # 悬浮球模式（默认）：只有一颗球，单击弹出主窗口
+    python run.py --window        # 传统窗口模式（--no-ball 同义）
     python run.py D:\\some\\path   # 启动后直接打开指定目录
 
 同时也是 PyInstaller 打包的入口脚本。
@@ -131,12 +132,31 @@ def acquire_single_instance():
     return handle            # 首个实例，句柄要留着直到进程结束
 
 
+def want_ball_mode() -> bool:
+    """
+    默认就是悬浮球模式：启动后只有一颗球，单击才弹出主窗口。
+
+    想用回原来的「开机就是一个窗口」，加 --window（或 --no-ball）。
+    """
+    return not any(flag in sys.argv for flag in ("--window", "--no-ball", "--normal"))
+
+
 def main():
     enable_dpi_awareness()
 
+    ball_mode = want_ball_mode()
+
     mutex = acquire_single_instance()
     if mutex is False:
-        return              # 已有实例在运行，已激活它，本进程退出
+        # 已有实例在跑。普通窗口模式下上面的代码已经把它激活了；
+        # 悬浮球模式没有「可见窗口」可激活，改发自定义消息让那颗球把主窗口弹出来。
+        if ball_mode:
+            try:
+                from ball_mode import activate_running_instance
+                activate_running_instance()
+            except Exception:
+                pass
+        return              # 本进程退出
 
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
@@ -156,6 +176,15 @@ def main():
         if os.path.exists(arg):
             win.navigate(arg)
             break
+
+    if ball_mode:
+        # 主窗口先建好但不出场，全部交互交给悬浮球
+        from ball_mode import BallController
+
+        controller = BallController(app, win, app_icon)
+        controller.start()
+        app._ball_controller = controller      # 持有引用，避免被回收
+        sys.exit(app.exec())
 
     win.show()
     sys.exit(app.exec())

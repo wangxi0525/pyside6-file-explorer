@@ -46,6 +46,8 @@ def main():
     print("启动:", EXE)
     si = subprocess.STARTUPINFO()
     si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    # 不设 wShowWindow 时默认是 SW_HIDE=0，窗口被藏起来，这里就永远测不到。
+    si.wShowWindow = 1          # SW_SHOWNORMAL
     si.wShowWindow = 1        # SW_SHOWNORMAL，正常显示
     proc = subprocess.Popen(
         [EXE, "C:\\"],
@@ -57,7 +59,7 @@ def main():
     # onefile 会先起一个解包进程，再 fork 出真正的 GUI 进程，
     # 所以要连续几秒轮询所有同名进程。
     seen_pids = {proc.pid}
-    for tick in range(14):
+    for tick in range(25):
         time.sleep(1)
         if proc.poll() is not None:
             print(f"  [{tick+1}s] 主进程已退出, code={proc.returncode}")

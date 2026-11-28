@@ -13,28 +13,43 @@ from PySide6.QtCore import (Qt, QDir, QSize, QTimer, QStandardPaths,
                             QThread, QObject, QMetaObject, Q_ARG, Slot,
                             QRectF, QUrl, QMimeData, QEvent, QPoint)
 from PySide6.QtGui import (QAction, QActionGroup, QBrush, QColor, QDesktopServices,
-                           QDrag, QDragEnterEvent, QDropEvent, QFontMetrics,
+                           QPalette,
+                           QDrag, QDragEnterEvent, QDropEvent, QFont, QFontMetrics,
                            QGuiApplication,
                            QKeySequence, QIcon, QPainter, QPen, QPixmap)
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QComboBox, QDialog, QDialogButtonBox,
-    QFileDialog, QFileSystemModel, QFrame, QHBoxLayout, QHeaderView, QLabel,
+    QCheckBox, QFileDialog, QFileSystemModel, QFrame, QHBoxLayout, QHeaderView,
+    QLabel,
     QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox,
     QProgressBar, QPushButton, QSplitter, QStackedWidget, QStatusBar,
     QScrollArea,
+    QPlainTextEdit, QSlider,
     QSizePolicy,
     QTableWidget, QTableWidgetItem, QToolBar, QToolButton, QToolTip,
     QVBoxLayout, QWidget, QAbstractItemView as AIV)
+
+try:                                     # 预览播放依赖 QtMultimedia
+    from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+    from PySide6.QtMultimediaWidgets import QVideoWidget
+    MEDIA_OK = True
+except Exception:                        # pragma: no cover - 环境缺模块时降级
+    QAudioOutput = QMediaPlayer = QVideoWidget = None
+    MEDIA_OK = False
 
 from core import (DirScan, DriveInfo, PreviewInfo, Worker, drive_icon_pixmap,
                   human_size, icon_for, is_hidden, kind_of, list_drives,
                   open_in_explorer, open_terminal, scan_dir, scan_preview,
                   send2trash, unique_name, EXT_COLOR_MAP,
                   load_favorites, save_favorites, add_favorite,
-                  remove_favorite, toggle_favorite)
+                  remove_favorite, toggle_favorite, parent_dir,
+                  preview_kind, read_text_preview, VIDEO_EXTS, AUDIO_EXTS,
+                  drive_system_icon)
+from dual_pane import DualPane
+from computer_page import COMPUTER_TOKEN, ComputerPage
 
 APP_NAME = "Qt 资源管理器"
-APP_VERSION = "1.6"
+APP_VERSION = "2.0"
 
 # 内部拖拽的标记：带这个格式说明是窗口内自己拖自己，
 # 落到文件夹上应当"移动"，而从别的程序拖进来仍然是"复制"。
@@ -713,6 +728,8 @@ class PreviewPane(QFrame):
 
     # 预览面板里点击子文件夹 -> 主窗口导航过去
     _open_requested = Signal(str)
+    # 媒体播完 -> 主窗口决定要不要自动播下一个
+    mediaEnded = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -778,6 +795,108 @@ class PreviewPane(QFrame):
         v.addWidget(self.hint, 1)
         self.scroll.setVisible(False)
 
+        # ---- 文本文档预览（自带滚动，不套在外层 scroll 里）----
+        self.text_panel = QWidget()
+        tp = QVBoxLayout(self.text_panel)
+        tp.setContentsMargins(10, 8, 10, 10)
+        tp.setSpacing(6)
+        self.text_meta = QLabel("")
+        self.text_meta.setWordWrap(True)
+        tp.addWidget(self.text_meta)
+        self.text_view = QPlainTextEdit()
+        self.text_view.setReadOnly(True)
+        self.text_view.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+        self.text_view.setFrameShape(QFrame.Shape.NoFrame)
+        mono = QFont("Consolas")
+        mono.setPointSizeF(9.5)
+        self.text_view.setFont(mono)
+        tp.addWidget(self.text_view, 1)
+        self.text_panel.setVisible(False)
+        v.addWidget(self.text_panel, 1)
+
+        # ---- 视频 / 音频预览 ----
+        self.media_panel = QWidget()
+        mp = QVBoxLayout(self.media_panel)
+        mp.setContentsMargins(10, 10, 10, 10)
+        mp.setSpacing(8)
+
+        # 视频区：QVideoWidget 自己不画样式表背景（空闲时是白的），
+        # 所以用一页"黑底占位 + 大播放符号"，真播放时再切到画面
+        self.stage = QStackedWidget()
+        self.stage.setMinimumHeight(140)
+        self.stage_hint = QLabel("\u25b6\n点击播放")
+        self.stage_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.stage_hint.setStyleSheet(
+            "background:#111418;color:#E0E6ED;font-size:22px;")
+        self.stage.addWidget(self.stage_hint)
+
+        self.video_widget = None
+        if MEDIA_OK:
+            self.video_widget = QVideoWidget()
+            self.stage.addWidget(self.video_widget)
+        mp.addWidget(self.stage, 1)      # 视频吃掉剩余高度
+
+        self.audio_art = QLabel()
+        self.audio_art.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.audio_art.setFixedHeight(100)
+        mp.addWidget(self.audio_art, 0)
+
+        self.media_name = QLabel("")
+        self.media_name.setWordWrap(True)
+        mp.addWidget(self.media_name)
+
+        self.media_hint = QLabel("")
+        self.media_hint.setWordWrap(True)
+        self.media_hint.setVisible(False)
+        mp.addWidget(self.media_hint)
+
+        bar = QHBoxLayout()
+        bar.setSpacing(6)
+        self.btn_play = QToolButton()
+        self.btn_play.setText("\u25b6")
+        self.btn_play.setFixedSize(26, 26)
+        self.btn_play.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_play.clicked.connect(self._toggle_play)
+        bar.addWidget(self.btn_play)
+        self.seek = QSlider(Qt.Orientation.Horizontal)
+        self.seek.setRange(0, 0)
+        self.seek.sliderPressed.connect(self._on_seek_press)
+        self.seek.sliderReleased.connect(self._on_seek_release)
+        bar.addWidget(self.seek, 1)
+        mp.addLayout(bar)
+
+        self.time_label = QLabel("00:00 / 00:00")
+        mp.addWidget(self.time_label)
+
+        self.chk_auto_next = QCheckBox("播完自动播下一个")
+        self.chk_auto_next.setChecked(True)
+        self.chk_auto_next.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.chk_auto_next.setToolTip(
+            "播放结束后，自动选中并播放列表里的下一个视频 / 音频")
+        self.chk_auto_next.toggled.connect(self._on_auto_next_toggled)
+        mp.addWidget(self.chk_auto_next)
+
+        self.btn_external = QPushButton("用系统播放器打开")
+        self.btn_external.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_external.clicked.connect(self._open_external)
+        self.btn_external.setVisible(False)
+        mp.addWidget(self.btn_external)
+
+        self._media_tail = QWidget()
+        mp.addWidget(self._media_tail, 1)
+
+        self.media_panel.setVisible(False)
+        v.addWidget(self.media_panel, 1)
+
+        self._player = None
+        self._audio = None
+        self._seeking = False
+        self._media_size = ""
+        self._media_mode = "video"
+        self._warming = False       # 正在静音预热第一帧
+        self._resume_from_zero = False   # 封面不是第 0 帧，播放前要回跳
+        self.auto_next = True
+
         self.show_placeholder()
 
     # ---- 占位状态 ----
@@ -802,10 +921,48 @@ class PreviewPane(QFrame):
         self.btn_goto.setIcon(QIcon(_arrow_pixmap("refresh", 15, c["dim"])))
         for r in self.body.findChildren(EntryRow):
             r.apply_theme(c)
+        # 文本 / 媒体预览的配色（写死浅色的话夜间会突兀）
+        self.text_meta.setStyleSheet(
+            f"color:{c['muted']};background:transparent;font-size:11px;")
+        self.text_view.setStyleSheet(
+            f"QPlainTextEdit{{background:{c['bg']};color:{c['fg']};border:none;"
+            f"selection-background-color:{c['accent_bg']};"
+            f"selection-color:{c['sel_fg']};}}")
+        self.text_panel.setStyleSheet(f"background:{c['bg']};")
+        self.media_panel.setStyleSheet(f"background:{c['bg']};")
+        self.media_name.setStyleSheet(
+            f"color:{c['fg']};background:transparent;font-size:12px;"
+            f"font-weight:600;")
+        self.media_hint.setStyleSheet(
+            f"color:{c['muted']};background:transparent;font-size:11px;")
+        self.time_label.setStyleSheet(
+            f"color:{c['dim']};background:transparent;font-size:11px;")
+        self.audio_art.setStyleSheet("background:transparent;")
+        self.btn_play.setStyleSheet(
+            f"QToolButton{{border:none;background:{c['hover']};border-radius:13px;"
+            f"color:{c['fg']};font-size:12px;}}"
+            f"QToolButton:hover{{background:{c['accent_bg']};color:{c['sel_fg']};}}")
+        self.btn_external.setStyleSheet(
+            f"QPushButton{{border:1px solid {c['border']};background:{c['alt_bg']};"
+            f"color:{c['fg']};border-radius:5px;padding:4px 8px;font-size:11px;}}"
+            f"QPushButton:hover{{background:{c['hover']};}}")
+        self.chk_auto_next.setStyleSheet(
+            f"QCheckBox{{color:{c['muted']};background:transparent;font-size:11px;}}"
+            f"QCheckBox::indicator{{width:12px;height:12px;}}")
+        self.seek.setStyleSheet(
+            f"QSlider::groove:horizontal{{height:4px;background:{c['grid']};"
+            f"border-radius:2px;}}"
+            f"QSlider::handle:horizontal{{width:10px;height:10px;margin:-4px 0;"
+            f"border-radius:5px;background:{c['accent2']};}}"
+            f"QSlider::sub-page:horizontal{{background:{c['accent']};"
+            f"border-radius:2px;}}")
 
     def show_placeholder(self, text: str = None):
         self.scroll.setVisible(False)
         self.hint.setVisible(True)
+        self.text_panel.setVisible(False)
+        self.media_panel.setVisible(False)
+        self.stop_media()
         self._last_rendered = None      # 清掉指纹，允许下次重新渲染
         if text:
             self.hint.setText(text)
@@ -817,6 +974,10 @@ class PreviewPane(QFrame):
         # 先把可能正挂着的 tooltip 收掉：下一步会删掉鼠标底下的控件，
         # 控件一没，Qt 会把气泡窗口跟着销毁/重建，表现为闪一下。
         QToolTip.hideText()
+        # 文本/媒体两块默认收起，各自的 show_* 会按需打开
+        self.text_panel.setVisible(False)
+        self.media_panel.setVisible(False)
+        self.stop_media()
         while self.body_layout.count():
             it = self.body_layout.takeAt(0)
             w = it.widget()
@@ -1034,6 +1195,245 @@ class PreviewPane(QFrame):
             pass
         self.body_layout.addStretch()
 
+    # ---- 文本文档 ----
+    def show_text(self, path: str):
+        """直接显示文本内容（日志 / 配置 / 代码 / 说明都走这里）。"""
+        self._clear()
+        self.path = path
+        self.hint.setVisible(False)
+        self.scroll.setVisible(False)
+        self.btn_goto.setEnabled(False)
+        self.title.setText("预览 · 文本")
+
+        text, enc, truncated, err = read_text_preview(path)
+        name = os.path.basename(path)
+        if err:
+            self.text_meta.setText(f"{name} · {err}")
+            self.text_view.setPlainText("")
+        else:
+            lines = text.count("\n") + (1 if text else 0)
+            meta = f"{name} · {enc} · {lines} 行"
+            if truncated:
+                meta += " · 仅显示前 200 KB"
+            self.text_meta.setText(meta)
+            self.text_view.setPlainText(text)
+            self.text_view.verticalScrollBar().setValue(0)
+        self.text_panel.setVisible(True)
+
+    # ---- 视频 / 音频 ----
+    def _ensure_player(self):
+        if not MEDIA_OK:
+            return None
+        if self._player is None:
+            self._player = QMediaPlayer(self)
+            self._audio = QAudioOutput(self)
+            self._audio.setVolume(0.9)
+            self._player.setAudioOutput(self._audio)
+            self._player.positionChanged.connect(self._on_pos)
+            self._player.durationChanged.connect(self._on_dur)
+            self._player.playbackStateChanged.connect(self._on_play_state)
+            self._player.errorOccurred.connect(self._on_media_error)
+            self._player.mediaStatusChanged.connect(self._on_media_status)
+            if self.video_widget is not None:
+                self._player.setVideoOutput(self.video_widget)
+        return self._player
+
+    def stop_media(self):
+        """切走 / 收起预览时停掉播放，别让声音在后台继续响。"""
+        if self._player is not None:
+            try:
+                # 只 pause 不 stop：QMediaPlayer 在 EndOfMedia 之后调 stop()
+                # 会和 ffmpeg 后端的解码线程互锁，整个界面直接卡死
+                # （用 faulthandler 抓到过现场）。换源交给下一次预览。
+                self._player.pause()
+            except RuntimeError:
+                pass
+        self._seeking = False
+        self._warming = False
+        self._resume_from_zero = False
+        stage = getattr(self, "stage", None)
+        if stage is not None and getattr(self, "stage_hint", None) is not None:
+            stage.setCurrentWidget(self.stage_hint)
+        if getattr(self, "seek", None) is not None:
+            self.seek.setRange(0, 0)
+            self.seek.setValue(0)
+        if getattr(self, "btn_play", None) is not None:
+            self.btn_play.setText("\u25b6")
+
+    def show_video(self, path: str):
+        self._prepare_media(path, "video")
+
+    def show_audio(self, path: str):
+        self._prepare_media(path, "audio")
+
+    def _prepare_media(self, path: str, mode: str):
+        self._clear()
+        self.path = path
+        self.hint.setVisible(False)
+        self.scroll.setVisible(False)
+        self.btn_goto.setEnabled(False)
+        self._media_mode = mode
+        self.title.setText("预览 · 视频" if mode == "video" else "预览 · 音频")
+        self.media_panel.setVisible(True)
+        self.media_hint.setText("点击 ▶ 播放" if mode == "video" else "点击 ▶ 试听")
+        self.media_hint.setVisible(True)
+        self.btn_external.setVisible(False)
+
+        self.media_name.setText(os.path.basename(path))
+        try:
+            self._media_size = human_size(os.path.getsize(path))
+        except OSError:
+            self._media_size = ""
+        self._update_time()
+
+        self.stage.setVisible(mode == "video")
+        self.audio_art.setVisible(mode == "audio")
+        self._media_tail.setVisible(mode == "audio")
+        if mode == "audio":
+            self.audio_art.setPixmap(icon_for(path, False, 96).pixmap(96, 96))
+
+        player = self._ensure_player()
+        if player is None:
+            # 没有多媒体组件时给条出路，别只留一块黑
+            self.media_hint.setText("当前环境不支持在预览里播放，可用系统播放器打开。")
+            self.media_hint.setVisible(True)
+            self.btn_external.setVisible(True)
+            self.btn_play.setEnabled(False)
+            return
+        self.btn_play.setEnabled(True)
+        player.setSource(QUrl.fromLocalFile(path))
+        self.seek.setRange(0, 0)
+        self.seek.setValue(0)
+        self.btn_play.setText("\u25b6")
+        if mode == "video":
+            self._warm_up_first_frame(player)
+
+    def _warm_up_first_frame(self, player) -> None:
+        """视频预览先出一帧当封面：静音播一小会儿再暂停回 0。
+
+        直接 setSource 之后画面区是黑的，看不出这文件长什么样；
+        播 300ms 让解码器渲染出画面，再暂停并把播放头拉回开头，
+        用户看到的就是"停住的第一帧"，点 ▶ 才真正开始放。
+        """
+        self._warming = True
+        if self._audio is not None:
+            self._audio.setMuted(True)
+        if self.video_widget is not None:
+            self.stage.setCurrentWidget(self.video_widget)
+        player.play()
+        # 播一小会儿再停：暂停会把当时那一帧留在画面上，
+        # 但"暂停状态下 seek"会把画面清空（实测纯白），所以这里不 seek。
+        QTimer.singleShot(900, self._finish_warm_up)
+
+    def _finish_warm_up(self) -> None:
+        if not self._warming:
+            return
+        self._warming = False
+        p = self._player
+        if p is not None:
+            try:
+                p.pause()
+                # 暂停态 seek 回 0 会把画面清空（实测纯白），所以不在这里回跳；
+                # 记一笔，等用户真正点播放时再拉回开头，开头那段不会丢
+                self._resume_from_zero = p.position() > 200
+            except RuntimeError:
+                pass
+        if self._audio is not None:
+            self._audio.setMuted(False)
+        self.btn_play.setText("\u25b6")
+
+    def _toggle_play(self):
+        p = self._player
+        if p is None:
+            return
+        if p.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            p.pause()
+        else:
+            self._warming = False
+            if self._audio is not None:
+                self._audio.setMuted(False)
+            if self._media_mode == "video" and self.video_widget is not None:
+                self.stage.setCurrentWidget(self.video_widget)
+            self._seek_to_start_if_warm()
+            p.play()
+
+    def _on_play_state(self, state):
+        playing = state == QMediaPlayer.PlaybackState.PlayingState
+        self.btn_play.setText("\u23f8" if playing else "\u25b6")
+
+    def _on_pos(self, ms):
+        if not self._seeking:
+            self.seek.setValue(int(ms))
+        self._update_time()
+
+    def _on_dur(self, ms):
+        self.seek.setRange(0, max(0, int(ms)))
+        self._update_time()
+
+    def _on_seek_press(self):
+        self._seeking = True
+
+    def _on_seek_release(self):
+        self._seeking = False
+        if self._player is not None:
+            self._player.setPosition(self.seek.value())
+
+    def _on_media_status(self, status):
+        if status == QMediaPlayer.MediaStatus.EndOfMedia and self._player is not None:
+            self._player.pause()
+            if self.auto_next and not self._warming:
+                # 关键：不能在播放器自己的信号回调里换 source / stop，
+                # 那样会把多媒体后端锁死，整个界面跟着卡住。推迟一拍再发。
+                QTimer.singleShot(0, self.mediaEnded.emit)
+
+    def _on_auto_next_toggled(self, checked: bool) -> None:
+        self.auto_next = bool(checked)
+
+    def _seek_to_start_if_warm(self) -> None:
+        """预热把播放头带到了 0.9s 左右，正式播放前拉回开头。"""
+        if self._resume_from_zero and self._player is not None:
+            try:
+                self._player.setPosition(0)
+            except RuntimeError:
+                pass
+        self._resume_from_zero = False
+
+    def play_media(self) -> None:
+        """直接开始播放当前媒体（自动播下一个时用）。"""
+        p = self._ensure_player()
+        if p is None:
+            return
+        self._warming = False
+        if self._audio is not None:
+            self._audio.setMuted(False)
+        if self._media_mode == "video" and self.video_widget is not None:
+            self.stage.setCurrentWidget(self.video_widget)
+        self._seek_to_start_if_warm()
+        p.play()
+
+    def _on_media_error(self, err, message=""):
+        self.media_hint.setText(f"无法播放：{message or err}")
+        self.media_hint.setVisible(True)
+        self.btn_external.setVisible(True)
+
+    @staticmethod
+    def _fmt_ms(ms: int) -> str:
+        sec = max(0, int(ms)) // 1000
+        return f"{sec // 60:02d}:{sec % 60:02d}"
+
+    def _update_time(self):
+        p = self._player
+        dur = p.duration() if p is not None else 0
+        pos = p.position() if p is not None else 0
+        txt = f"{self._fmt_ms(pos)} / {self._fmt_ms(dur)}"
+        if self._media_size:
+            txt += f" · {self._media_size}"
+        self.time_label.setText(txt)
+
+    def _open_external(self):
+        if self.path:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(self.path))
+
     def goto(self):
         """进入当前预览的路径（点标题栏的箭头按钮）。"""
         if self.path:
@@ -1077,36 +1477,78 @@ class NavHistory:
 
 
 class UsageBar(QWidget):
-    """极简容量条：底槽 + 填充，一眼看出用了多少。"""
+    """容量条：圆头底槽 + 圆头填充，配色跟主题走，剩余不足时变色。
+
+    参照 Windows 11 资源管理器里的分区条：细、全圆角、无边框，
+    底槽是"凹槽"（半透明），填充是实色；用到 75% 转琥珀、90% 转红。
+    """
+
+    HEIGHT = 6
 
     def __init__(self, pct: int, parent=None):
         super().__init__(parent)
         self.pct = max(0, min(100, int(pct)))
-        self.setFixedHeight(5)
+        self.setFixedHeight(self.HEIGHT)
         self.setStyleSheet("background:transparent;")
+        self._c = None
 
     def apply_theme(self, c: dict):
-        """按主题更新容量条底槽颜色。"""
-        self._track = c["bar_bg"]
+        """记下主题：底槽和填充色都跟着深浅两套走。"""
+        self._c = c
+        self._track = c.get("bar_bg", "#E3E7EA")
+        self.update()
+
+    def _is_dark(self) -> bool:
+        bg = (self._c or {}).get("bg", "#FFFFFF").lstrip("#")
+        try:
+            r, g, b = (int(bg[i:i + 2], 16) for i in (0, 2, 4))
+        except (ValueError, IndexError):
+            return False
+        return (r * 299 + g * 587 + b * 114) / 1000 < 128
 
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         w, h = self.width(), self.height()
-        r = h / 2
+        if w <= 0 or h <= 0:
+            return
+        dark = self._is_dark()
+        radius = h / 2.0
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(getattr(self, "_track", "#E3E7EA")))   # 底槽
-        p.drawRoundedRect(0, 0, w, h, r, r)
+
+        # 底槽：深色下用半透明白、浅色下用半透明黑，
+        # 比铺一层实色更像"凹槽"，也不会和背景撞色
+        p.setBrush(QColor(255, 255, 255, 30) if dark else QColor(0, 0, 0, 24))
+        p.drawRoundedRect(QRectF(0, 0, w, h), radius, radius)
+
         if self.pct >= 90:
-            fill = QColor("#EF5350")                   # 快满了，红色警示
+            fill = QColor("#FF6B6B") if dark else QColor("#E53935")
         elif self.pct >= 75:
-            fill = QColor("#FFA726")
+            fill = QColor("#FFB74D") if dark else QColor("#F2A33C")
         else:
-            fill = QColor("#42A5F5")
-        fw = max(h, int(w * self.pct / 100))
+            fill = QColor("#4FC3F7") if dark else QColor("#0A84FF")
+
+        fw = max(float(h), w * self.pct / 100.0)
         p.setBrush(fill)
-        p.drawRoundedRect(0, 0, fw, h, r, r)
+        p.drawRoundedRect(QRectF(0, 0, fw, h), radius, radius)
         p.end()
+
+
+def _drive_icon(d: "DriveInfo", size: int = 22) -> QPixmap:
+    """分区 / 位置图标：统一用系统图标，取不到再回退到自绘图形。
+
+    盘符是磁盘图标；「位置」类（主目录/桌面/下载/文档/音乐/视频/图片）
+    Shell 会给出各自的专属图标（桌面是显示器、下载是带箭头文件夹……），
+    所以不用再区分 home，全部走系统图标就行。
+    """
+    qic = drive_system_icon(d.root)
+    if not qic.isNull():
+        pm = qic.pixmap(QSize(size * 2, size * 2))
+        if not pm.isNull():
+            return pm.scaled(size, size,
+                             Qt.AspectRatioMode.KeepAspectRatio,
+                             Qt.TransformationMode.SmoothTransformation)
+    return drive_icon_pixmap(d, size)
 
 
 class DriveItemWidget(QWidget):
@@ -1127,10 +1569,10 @@ class DriveItemWidget(QWidget):
         lay.setSpacing(8)
 
         icon = QLabel()
-        pm = drive_icon_pixmap(d)
+        pm = _drive_icon(d, 22 if compact else 24)
         if not pm.isNull():
             icon.setPixmap(pm)
-        icon.setFixedSize(18 if compact else 22, 18 if compact else 22)
+        icon.setFixedSize(22 if compact else 24, 22 if compact else 24)
         icon.setStyleSheet("background:transparent;")
         lay.addWidget(icon, 0, Qt.AlignmentFlag.AlignVCenter)
 
@@ -1322,6 +1764,10 @@ def _view_pixmap(kind: str, size: int = 18, color="#546E7A") -> QPixmap:
         # 三列由左至右逐级缩进，表示 Miller 列视图的级联展开
         for cx, top in ((2, 2), (8, 4), (14, 6)):
             p.drawRect(cx, top, 3, size - top - 2)
+    elif kind == "dual":
+        # 双栏：左边宽、右边窄的两块，暗示"两个窗格并排"
+        p.drawRect(2, 3, size - 10, size - 6)
+        p.drawRect(size - 6, 3, 4, size - 6)
     elif kind in ("eye", "eye_off"):
         # 预览开关：睁眼 / 加一道斜杠表示已关闭
         p.drawEllipse(QRectF(2, 4.5, size - 4, size - 9))
@@ -1488,14 +1934,68 @@ class CascadeView(QWidget):
         lst.installEventFilter(self)
         v.addWidget(lst, 1)
         self._fill(lst, path)
-        # 列宽按本列条目的名字长度定，不看别的列
-        names = [lst.item(i).text() for i in range(lst.count())]
-        width = _cover_width(QFontMetrics(lst.font()), names, self.COVER) + self.COL_PAD
-        box.setFixedWidth(max(self.COL_MIN, min(self.COL_MAX, width)))
+        # 列宽按本列条目的名字长度定；先记成"自然宽度"，
+        # 空间不够时由 _rebalance 决定谁让位
+        natural = self._natural_width_of(lst)
+        box.setProperty("natural_w", natural)
+        box.setFixedWidth(natural)
         if lst.count() == 0:
             # 空列不标一下，整片白会让人以为是没加载出来
             head.setText(head.text() + "（空）")
         return box, lst
+
+    def _natural_width_of(self, lst: QListWidget) -> int:
+        names = [lst.item(i).text() for i in range(lst.count())]
+        width = _cover_width(QFontMetrics(lst.font()), names, self.COVER) + self.COL_PAD
+        return max(self.COL_MIN, min(self.COL_MAX, width))
+
+    def _rebalance(self, scroll: bool = False) -> None:
+        """按可用宽度分配列宽：不够时从**最左边**开始压，保住右边正在看的列。
+
+        scroll=True 时分配完把横向滚动条推到最右——级联里"正在看的那一级"
+        永远在最右边，空间不够（比如预览窗格一开）时必须让它整列露出来，
+        否则用户看到的永远是半截文件名。
+
+        级联里越靠右越是"当前这一级"，被切掉就看不清文件名了；
+        左边已经翻过去的列压窄一点不影响使用。点击/展开某列后它成为活动列，
+        宽度会自动恢复（活动列一次都不压）。
+        """
+        n = len(self._boxes)
+        if n == 0:
+            return
+        avail = self._scroll.viewport().width()
+        if avail <= 0:
+            avail = self.width()
+        if avail <= 0:
+            return
+
+        widths = [int(b.property("natural_w") or self.COL_MIN) for b in self._boxes]
+        deficit = sum(widths) - avail
+        if deficit > 0:
+            for i in range(n):                 # 从最左边开始削
+                if deficit <= 0:
+                    break
+                if i == self._active:          # 活动列留到最后
+                    continue
+                room = widths[i] - self.COL_MIN
+                if room <= 0:
+                    continue
+                take = min(room, deficit)
+                widths[i] -= take
+                deficit -= take
+            # 活动列到此为止不再让位：前面都压到下限还不够的话，
+            # 宁可让内容横向滚动，也不切掉正在看的那一列
+
+        for box, w in zip(self._boxes, widths):
+            if box.width() != w:
+                box.setFixedWidth(w)
+        if scroll:
+            QTimer.singleShot(0, self._scroll_to_end)
+
+    def resizeEvent(self, event):  # noqa: N802 (Qt API)
+        super().resizeEvent(event)
+        # 窗口/预览一变宽窄就重新分配，并把最右那列拉回视野
+        self._rebalance(scroll=True)
 
     def _fill(self, lst: QListWidget, path: str) -> None:
         lst.clear()
@@ -1524,7 +2024,7 @@ class CascadeView(QWidget):
         self._cols.append(lst)
         self._paths.append(path)
         self._active = 0
-        QTimer.singleShot(0, self._scroll_to_end)
+        self._rebalance(scroll=True)
 
     def reload(self) -> None:
         """原地重扫所有列（刷新/删除/新建后用），保留展开层级。"""
@@ -1534,6 +2034,9 @@ class CascadeView(QWidget):
             for r in range(col.count()):
                 if col.item(r).data(Qt.ItemDataRole.UserRole) in sel:
                     col.item(r).setSelected(True)
+            if i < len(self._boxes):
+                self._boxes[i].setProperty("natural_w", self._natural_width_of(col))
+        self._rebalance()
 
     def _truncate(self, n: int) -> None:
         while len(self._cols) > n:
@@ -1546,6 +2049,7 @@ class CascadeView(QWidget):
                 box.deleteLater()
         if self._active >= len(self._cols):
             self._active = len(self._cols) - 1
+        self._rebalance()
 
     def _expand(self, idx: int, path: str) -> None:
         if idx + 1 < len(self._cols) and self._paths[idx + 1] == path:
@@ -1557,9 +2061,9 @@ class CascadeView(QWidget):
         self._cols.append(lst)
         self._paths.append(path)
         self._active = idx + 1
+        self._rebalance(scroll=True)
         self.path_changed.emit(path)
         self.selection_changed.emit(path)   # 预览跟着显示这个文件夹
-        QTimer.singleShot(0, self._scroll_to_end)
 
     def _scroll_to_end(self) -> None:
         bar = self._scroll.horizontalScrollBar()
@@ -1570,6 +2074,7 @@ class CascadeView(QWidget):
     def _on_click(self, col: QListWidget, item: QListWidgetItem) -> None:
         idx = self._cols.index(col) if col in self._cols else -1
         self._active = idx
+        self._rebalance()        # 点了哪一列，哪一列就恢复自然宽度
         path = item.data(Qt.ItemDataRole.UserRole)
         if not path:
             return
@@ -1619,6 +2124,20 @@ class CascadeView(QWidget):
             return
         idx = self._active if 0 <= self._active < len(self._cols) else len(self._cols) - 1
         self._cols[idx].selectAll()
+
+    def select_path(self, path: str) -> bool:
+        """在活动列里选中指定项（自动播下一个时用来同步高亮）。"""
+        if not self._cols:
+            return False
+        idx = self._active if 0 <= self._active < len(self._cols) else len(self._cols) - 1
+        col = self._cols[idx]
+        for i in range(col.count()):
+            it = col.item(i)
+            if it is not None and it.data(Qt.ItemDataRole.UserRole) == path:
+                col.setCurrentItem(it)
+                col.scrollToItem(it)
+                return True
+        return False
 
     def active_names(self) -> list[str]:
         """当前活动列里所有条目的名字，用于估算预览窗格该多宽。"""
@@ -1736,6 +2255,14 @@ class CascadeView(QWidget):
 class Explorer(QMainWindow):
     VIEW_ICON, VIEW_LIST, VIEW_DETAIL, VIEW_CASCADE = 0, 1, 2, 3
 
+    # 预览窗格自适应宽度的边界
+    PREVIEW_MIN_W = 220        # 太窄了信息挤成一条，留个下限
+    PREVIEW_MAX_W = 520        # 内容再长也不无限撑
+    PREVIEW_MAX_RATIO = 3      # 并且不超过窗口宽度的 1/3，别把文件列表挤没
+    # 视频 / 音频 / 文本这类要"看得见内容"的预览：放宽到占满可用空间
+    PREVIEW_WIDE_RATIO = 0.45  # 媒体/文本预览最多占窗口的 45%
+    PREVIEW_CONTENT_MIN = 380  # 文件列表至少留 380px，别被预览吃光
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle(APP_NAME)
@@ -1749,6 +2276,9 @@ class Explorer(QMainWindow):
         self.view_mode = self.VIEW_ICON
         self.preview_enabled = True
         self._preview_manual = False    # 用户手动拖过分隔条后，本次会话不再自动调宽
+        self._preview_wide = False      # 当前是不是"要看清内容"的宽预览（媒体/文本）
+        self._cascade_auto_closed = False   # 级联里预览是"被自动收起"的，选中媒体时可自动再开
+        self._advancing = False             # 正在自动切下一个媒体（防重入）
         self._press_pos = None          # 拖拽起点的按下位置
         self._hl_item = None            # 拖动经过时高亮的目标行
         self.sort_key = "name"
@@ -1821,7 +2351,7 @@ class Explorer(QMainWindow):
         # 视图切换：四种模式一组按钮
         self._view_btns = []
         wrap = QWidget()
-        wrap.setFixedSize(142, 36)
+        wrap.setFixedSize(176, 36)
         wrap_l = QHBoxLayout(wrap)
         wrap_l.setContentsMargins(2, 1, 2, 1)
         wrap_l.setSpacing(0)
@@ -1837,6 +2367,16 @@ class Explorer(QMainWindow):
             b.clicked.connect(lambda _, m=mode: self.set_view(m))
             wrap_l.addWidget(b)
             self._view_btns.append(b)
+
+        # 双栏开关：和视图按钮并排，单独一个（它不是"视图"，是布局）
+        self.btn_dual = QToolButton()
+        self.btn_dual.setToolTip("双栏模式 (Ctrl+Shift+D)")
+        self.btn_dual.setFixedSize(34, 34)
+        self.btn_dual.setCheckable(True)
+        self.btn_dual.setIcon(QIcon(_view_pixmap("dual")))
+        self.btn_dual.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_dual.clicked.connect(self.toggle_dual)
+        wrap_l.addWidget(self.btn_dual)
         nl.addWidget(wrap)
 
         menu_btn = self._nav_btn("menu", "主菜单", self.show_main_menu)
@@ -1947,20 +2487,35 @@ class Explorer(QMainWindow):
         lay.addWidget(nav)
         lay.addWidget(crumb)
 
-        # 三栏：驱动器栏 | 内容区 | 预览窗格，分隔条均可拖拽
+        # 四栏：驱动器栏 | 内容区 | 预览窗格 | 双栏右窗格（默认隐藏），分隔条均可拖拽
         self.sidebar = self._build_sidebar()
         self.preview = self._build_preview()
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
         self.splitter.addWidget(self.sidebar)
+        self.computer = ComputerPage()
+        self.computer.driveActivated.connect(self.navigate)
+        self._on_computer = False
+        self.stack.addWidget(self.computer)
         self.splitter.addWidget(self.stack)
         self.splitter.addWidget(self.preview)
+
+        # 双栏模式的右窗格：和预览窗格抢同一个位置，同一时间只显示其中一个
+        self.dual = DualPane(self)
+        self.dual.closed.connect(self.toggle_dual)
+        self.dual.transfer.connect(self._on_dual_transfer)
+        self.dual.copyToLeft.connect(self._on_dual_copy_to_left)
+        self.splitter.addWidget(self.dual)
+        self.dual.setVisible(False)
+
         self.splitter.setStretchFactor(0, 0)
         self.splitter.setStretchFactor(1, 1)
         self.splitter.setStretchFactor(2, 0)
+        self.splitter.setStretchFactor(3, 0)
         self.splitter.setCollapsible(0, True)
         self.splitter.setCollapsible(1, False)
         self.splitter.setCollapsible(2, True)
-        self.splitter.setSizes([210, 720, 250])
+        self.splitter.setCollapsible(3, True)
+        self.splitter.setSizes([210, 720, 250, 0])
         self.splitter.setHandleWidth(4)
         self.splitter.splitterMoved.connect(self._on_splitter_moved)
         # 现在有了父对象，再设可见性就不会弹出游离的顶层小窗了
@@ -2001,6 +2556,7 @@ class Explorer(QMainWindow):
         """
         pane = PreviewPane()
         pane._open_requested.connect(self.navigate)
+        pane.mediaEnded.connect(self._on_media_ended)
         self._install_preview_worker(pane)
         return pane
 
@@ -2045,12 +2601,121 @@ class Explorer(QMainWindow):
             pane.show_loading(path)
             self.preview_scanner.request(path)
         else:
-            ext = os.path.splitext(path)[1].lower()
             pane.path = path
-            if ext in IMAGE_EXTS:
-                pane.show_image(path)
-            else:
-                pane.show_file(path)
+            self._dispatch_preview(path)
+
+    # ---------------- 媒体连播
+
+    def _ordered_paths(self) -> list[str]:
+        """当前视图按显示顺序排列的完整路径（找"下一个"用）。"""
+        if self.view_mode == self.VIEW_CASCADE:
+            base = ""
+            try:
+                base = self.cascade.active_path()
+            except AttributeError:
+                base = self.cwd
+            return [os.path.join(base, n) for n in self.cascade.active_names()]
+        if self.view_mode == self.VIEW_ICON:
+            out = []
+            for i in range(self.icon_list.count()):
+                p = self.icon_list.item(i).data(Qt.ItemDataRole.UserRole)
+                if p:
+                    out.append(p)
+            return out
+        out = []
+        for r in range(self.list_table.rowCount()):
+            it = self.list_table.item(r, 0)
+            if it is not None:
+                p = it.data(Qt.ItemDataRole.UserRole)
+                if p:
+                    out.append(p)
+        return out
+
+    def _next_media_path(self, current: str) -> str:
+        """列表里当前文件之后，第一个能播放的视频/音频。"""
+        paths = self._ordered_paths()
+        try:
+            start = paths.index(current) + 1
+        except ValueError:
+            start = 0
+        for p in paths[start:]:
+            if preview_kind(p) in ("video", "audio"):
+                return p
+        return ""
+
+    def _select_path(self, path: str) -> None:
+        """把某个路径在当前视图里选中（找不到就安静跳过）。"""
+        try:
+            if self.view_mode == self.VIEW_CASCADE:
+                self.cascade.select_path(path)
+                return
+            if self.view_mode == self.VIEW_ICON:
+                for i in range(self.icon_list.count()):
+                    it = self.icon_list.item(i)
+                    if it.data(Qt.ItemDataRole.UserRole) == path:
+                        self.icon_list.setCurrentItem(it)
+                        self.icon_list.scrollToItem(it)
+                        return
+                return
+            for r in range(self.list_table.rowCount()):
+                it = self.list_table.item(r, 0)
+                if it is not None and it.data(Qt.ItemDataRole.UserRole) == path:
+                    self.list_table.selectRow(r)
+                    self.list_table.scrollToItem(it)
+                    return
+        except RuntimeError:
+            pass
+
+    def _on_media_ended(self) -> None:
+        """播完了：如果开着"自动播下一个"，就换到列表里的下一个媒体继续放。
+
+        整个过程推迟一拍执行：播放器的媒体状态回调里不能直接停/换源，
+        否则多媒体后端会死锁（表现为整个窗口卡住、点哪都没反应）。
+        """
+        if getattr(self, "_advancing", False):
+            return                      # 已经在切了，别叠第二次
+        if not getattr(self.preview, "auto_next", False):
+            return
+        self._advancing = True
+        QTimer.singleShot(0, self._advance_to_next_media)
+
+    def _advance_to_next_media(self) -> None:
+        try:
+            current = self.preview.path
+            if not current or not getattr(self.preview, "auto_next", False):
+                return
+            nxt = self._next_media_path(current)
+            if not nxt:
+                self.statusBar().showMessage("已经是列表里最后一个可播放文件", 3000)
+                return
+            self._select_path(nxt)                 # 列表高亮跟着走
+            self.preview.path = None               # 绕过去重，强制重渲染
+            self._dispatch_preview(nxt)
+            self.preview.play_media()              # 直接接着放，不用再点一次
+            self.statusBar().showMessage(f"自动播放：{os.path.basename(nxt)}", 3000)
+        finally:
+            QTimer.singleShot(0, self._clear_advancing)
+
+    def _clear_advancing(self) -> None:
+        self._advancing = False
+
+    def _dispatch_preview(self, path: str):
+        """按类型选预览方式：图片 / 视频 / 音频 / 文本 / 普通文件信息。"""
+        # 先按类型把窗格宽度调到位，再渲染内容（媒体/文本要更宽）
+        self._fit_preview_width(path)
+        ext = os.path.splitext(path)[1].lower()
+        if ext in IMAGE_EXTS:
+            self.preview.show_image(path)
+            return
+        kind = preview_kind(path)
+        if kind == "video":
+            self.preview.show_video(path)
+        elif kind == "audio":
+            self.preview.show_audio(path)
+        elif kind == "text":
+            self.preview.show_text(path)
+        else:
+            self.preview.show_file(path)
 
     def _on_preview_ready(self, path: str, info):
         """后台扫描完成，回到 UI 线程渲染。"""
@@ -2097,7 +2762,7 @@ class Explorer(QMainWindow):
         用户拖过分隔条后，本次会话内不再自动调预览宽度——
         否则刚拖到合眼缘的宽度，随便点一下文件就被改回去，很恼人。
         """
-        if index == 1:                  # 0=侧栏|内容，1=内容|预览
+        if index == 1 and not self.dual.isVisible():   # 0=侧栏|内容，1=内容|预览
             self._preview_manual = True
 
     def _current_names(self) -> list[str]:
@@ -2114,41 +2779,232 @@ class Explorer(QMainWindow):
                 out.append(it.text())
         return out
 
+    def _preview_width_cap(self) -> int:
+        """预览窗格的自适应上限：窗口宽度的 1/3（窄窗口下不低于最小宽度）。"""
+        return max(self.PREVIEW_MIN_W, self.width() // self.PREVIEW_MAX_RATIO)
+
+    def _wide_preview_width(self, total: int, side: int) -> int:
+        """视频 / 音频 / 文本预览的目标宽度：把空白空间全给预览。
+
+        文件列表只需要放得下自己那批文件名（跟窄预览同一套算法），
+        剩下的宽度统统给预览——列表里只有三个文件时，预览自然更宽。
+        """
+        fm = QFontMetrics(self.preview.font())
+        need = _cover_width(fm, self._current_names(), 0.9)
+        list_w = max(self.PREVIEW_CONTENT_MIN, need + 56 if need else 0)
+        # 空白全给预览；但列表名字特别长时也不能把预览挤没，
+        # 所以再加一个"至少占 45%"的下限
+        floor = int(total * self.PREVIEW_WIDE_RATIO)
+        want = max(floor, total - side - list_w)
+        want = min(want, total - side - self.PREVIEW_CONTENT_MIN)   # 列表至少留 380
+        return max(self.PREVIEW_MIN_W, want)
+
     def _fit_preview_width(self, path: str = "") -> None:
         """
-        预览窗格宽度按当前列表条目名的 90% 覆盖来定，限制 220~520px。
+        按预览内容决定预览窗格宽度，两种策略：
 
-        以整个列表为准、而不是只看选中项：选中项一会儿长一会儿短，
-        跟着它调会让分隔条左右乱跳。90% 之外的超长名字在预览里换行显示。
+        1. **视频 / 音频 / 文本**（要看清内容）：占满可用空间，
+           只给文件列表留 300px 下限，最多到窗口的 68%；
+        2. **文件夹 / 其它**：按列表条目名的 90% 覆盖来定，220~520px
+           且不超过窗口的 1/3，免得预览把列表挤没。
+
+        用户自己拖过分隔条之后（_preview_manual），两种策略都不再动手——
+        辛辛苦苦调好的宽度不该因为点了下一个文件就被改回去。
         """
         if not self.preview_enabled or self._preview_manual:
             return
         if not hasattr(self, "splitter"):
             return
-        fm = QFontMetrics(self.preview.font())
-        need = _cover_width(fm, self._current_names(), 0.9)
-        if not need and path:
-            need = fm.horizontalAdvance(os.path.basename(path.rstrip("\\/")))
-        # 名称宽度 + 图标与内边距
-        want = max(220, min(520, need + 56))
         sizes = self.splitter.sizes()
-        if len(sizes) != 3:
+        if len(sizes) < 3:
             return
+        total = sum(sizes) or self.width()
+        side = sizes[0]
+
+        kind = preview_kind(path) if path else ""
+        wide = kind in ("video", "audio", "text")
+        self._preview_wide = wide
+
+        if wide:
+            want = self._wide_preview_width(total, side)
+        else:
+            fm = QFontMetrics(self.preview.font())
+            need = _cover_width(fm, self._current_names(), 0.9)
+            if not need and path:
+                need = fm.horizontalAdvance(os.path.basename(path.rstrip("\\/")))
+            # 名称宽度 + 图标与内边距，再受 1/3 窗口宽度约束
+            want = max(self.PREVIEW_MIN_W, min(self.PREVIEW_MAX_W, need + 56))
+            want = min(want, self._preview_width_cap())
+
         if abs(sizes[2] - want) < 4:
             return
-        total = sizes[0] + sizes[1] + sizes[2]
-        content = max(200, total - sizes[0] - want)
-        self.splitter.setSizes([sizes[0], content, total - sizes[0] - content])
+        content = max(self.PREVIEW_CONTENT_MIN if wide else 200,
+                      total - side - want)
+        self.splitter.setSizes([side, content, total - side - content]
+                               + list(sizes[3:]))
+
+    def _clamp_preview_width(self) -> None:
+        """
+        窗口变窄时把预览窗格收回到 1/3 以内。
+
+        拖过分隔条的按用户的来（_preview_manual），不去抢他手里的宽度。
+        """
+        if self._preview_manual or not self.preview_enabled:
+            return
+        if getattr(self, "_preview_wide", False):
+            return          # 媒体/文本预览本来就要宽，别按 1/3 收回去
+        if not hasattr(self, "splitter"):
+            return
+        sizes = self.splitter.sizes()
+        if len(sizes) < 3:
+            return
+        cap = self._preview_width_cap()
+        if sizes[2] <= cap + 4:
+            return
+        total = sum(sizes)
+        content = max(200, total - sizes[0] - cap)
+        self.splitter.setSizes([sizes[0], content, total - sizes[0] - content]
+                               + list(sizes[3:]))
+
+    # ---------------- 双栏模式
+
+    def toggle_dual(self, *_args):
+        """
+        切换双栏。
+
+        注意：Qt 的 QAction.triggered / QToolButton.clicked 都会带一个
+        checked 参数（非 checkable 时恒为 False），所以这里**必须忽略**它——
+        否则快捷键一按就被当成"要关闭"，永远打不开。
+        """
+        self.set_dual(not self.dual.isVisible())
+
+    def set_dual(self, want: bool):
+        """
+        双栏：内容区右侧多一栏，独立浏览另一个目录，可在两栏之间搬文件。
+
+        右栏和预览窗格抢同一个位置（同一个 splitter 单元），同一时间只显示一个：
+        开双栏自动收起预览，关双栏再把预览恢复回来。
+        """
+        want = bool(want)
+        if want == self.dual.isVisible():
+            return
+
+        sizes = self.splitter.sizes()
+        total = sum(sizes) or self.width()
+        side = sizes[0] if sizes else 210
+
+        if want:
+            self._preview_before_dual = self.preview_enabled
+            self.preview_enabled = False
+            self.preview.stop_media()      # 双栏会顶掉预览，别让声音继续响
+            self.preview.setVisible(False)
+
+            self.dual.apply_theme(getattr(self, "_c", THEMES["light"]))
+            self.dual.set_show_hidden(self.show_hidden)
+            # 头一次开右栏：落在左栏的上一级（看同级目录最常用）；
+            # 之后用户自己挪过就记住，只有跟左栏撞成同一个目录时才重定位
+            first = not getattr(self.dual, "touched", False)
+            if first or not os.path.isdir(self.dual.cwd) or \
+                    os.path.normcase(self.dual.cwd) == os.path.normcase(self.cwd):
+                parent = os.path.dirname(self.cwd.rstrip("\\/"))
+                self.dual.set_path(parent if os.path.isdir(parent) else self.cwd)
+            else:
+                self.dual.reload()
+            self.dual.setVisible(True)
+
+            right = max(300, min(520, total // 3))
+            self.splitter.setSizes([side, max(240, total - side - right), 0, right])
+            self.statusBar().showMessage(
+                "双栏模式：右栏里右键「复制到左栏/移动到左栏」，或直接把文件拖过去"
+                "（按住 Shift 拖 = 移动）", 6000)
+        else:
+            self.dual.setVisible(False)
+            self.preview_enabled = bool(getattr(self, "_preview_before_dual", True))
+            self.preview.setVisible(self.preview_enabled)
+            if self.preview_enabled:
+                want_w = max(self.PREVIEW_MIN_W, min(320, total // 4))
+                self.splitter.setSizes([side, max(240, total - side - want_w), want_w, 0])
+                self._fit_preview_width()
+            else:
+                self.splitter.setSizes([side, max(240, total - side), 0, 0])
+
+        self._sync_dual_button()
+        self._sync_preview_toggle()
+        # 双栏时把预览的眼睛按钮收起来，否则它会压住右栏底部
+        try:
+            self.preview_toggle.setVisible(not self.dual.isVisible())
+        except AttributeError:
+            pass
+
+    def _sync_dual_button(self):
+        """工具栏双栏按钮的高亮（跟随主题）。"""
+        btn = getattr(self, "btn_dual", None)
+        if btn is None:
+            return
+        on = self.dual.isVisible()
+        btn.setChecked(on)
+        c = getattr(self, "_c", THEMES["light"])
+        btn.setStyleSheet(
+            f"background:{c['accent_bg']}; border-radius:6px;" if on else "")
+
+    def _on_dual_transfer(self, paths, dest, move):
+        """右栏拖入文件（或右栏自己发起的搬运）。"""
+        self._start_transfer(paths, dest, move)
+
+    def _on_dual_copy_to_left(self, paths, move):
+        """右栏 -> 左栏：目标就是左栏当前目录。"""
+        self._start_transfer(paths, self.cwd, move)
+
+    def action_copy_to_dual(self):
+        sel = self.selected_paths()
+        if sel:
+            self._start_transfer(sel, self.dual.cwd, False)
+
+    def action_move_to_dual(self):
+        sel = self.selected_paths()
+        if sel:
+            self._start_transfer(sel, self.dual.cwd, True)
+
+    def _start_transfer(self, paths, dest, move=False):
+        """统一入口：复制/移动一批文件到目标目录（后台线程 + 进度条）。"""
+        if not paths:
+            return
+        dest = os.path.abspath(dest)
+        if not os.path.isdir(dest):
+            self.statusBar().showMessage(f"目标目录不存在：{dest}", 5000)
+            return
+        # 目标就是源目录 -> 跳过，免得自己复制自己复制出一堆"副本"
+        todo = [p for p in paths
+                if os.path.normcase(os.path.dirname(os.path.abspath(p)))
+                != os.path.normcase(dest)]
+        if not todo:
+            self.statusBar().showMessage("目标就是源目录，无需操作", 4000)
+            return
+        self._op_kind = "移动" if move else "复制"
+        self.statusBar().showMessage(f"正在{self._op_kind} {len(todo)} 项到 {dest} …")
+        if move:
+            self.worker.do_move(list(todo), dest)
+        else:
+            self.worker.do_copy(list(todo), dest)
 
     def toggle_preview(self):
+        self._cascade_auto_closed = False     # 用户自己开关过，就不再自动打开
+        # 双栏开着的时候，F12 先把双栏收起来再说预览
+        if self.dual.isVisible():
+            self.set_dual(False)
+            return
         self.preview_enabled = not self.preview_enabled
         self.preview.setVisible(self.preview_enabled)
         self._sync_preview_toggle()
         if self.preview_enabled:
             sel = self.selected_paths()
             self.request_preview(sel[0] if sel else self.cwd, force=True)
+            # 重新打开时也要守住「不超过 1/3」的宽度
+            self._fit_preview_width(sel[0] if sel else self.cwd)
+            self._clamp_preview_width()
         else:
             self.preview_scanner.cancel()
+            self.preview.stop_media()
 
     def _sync_preview_toggle(self):
         """右下角预览开关的图标、提示和配色，随主题与开关状态刷新。"""
@@ -2181,6 +3037,7 @@ class Explorer(QMainWindow):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._place_preview_toggle()
+        self._clamp_preview_width()
 
     def _build_sidebar(self):
         """左侧栏：常用目录 + 所有磁盘分区。"""
@@ -2197,6 +3054,9 @@ class Explorer(QMainWindow):
         v.setSpacing(0)
 
         self.side_list = QListWidget()
+        # 图标基准尺寸：收藏夹条目按这个渲染，位置/盘符用同样的基准，
+        # 三者看起来才一样大（不设的话收藏夹走样式默认值，比旁边大一圈）
+        self.side_list.setIconSize(QSize(20, 20))
         self.side_list.setFrameShape(QFrame.Shape.NoFrame)
         self.side_list.setSpacing(1)
         self.side_list.setUniformItemSizes(False)
@@ -2282,6 +3142,12 @@ class Explorer(QMainWindow):
                     add(d)
 
         self.side_list.blockSignals(False)
+        # 新建出来的条目带的是浅色默认配色，这里按当前主题刷一遍。
+        # 否则夜间模式启动、或切换分组重建侧栏时，盘符/位置名会是深色字，
+        # 压在深色底上几乎看不见。
+        c = getattr(self, "_c", THEMES["light"])
+        for _item, widget in self._drive_widgets:
+            widget.apply_theme(c)
         self._sync_side_selection(current)
 
     def _side_header(self, text, group=None):
@@ -2338,7 +3204,7 @@ class Explorer(QMainWindow):
         it = QListWidgetItem(name)          # 必须带文本，否则只显示图标
         it.setData(Qt.ItemDataRole.UserRole, path)
         it.setToolTip(path)
-        it.setIcon(icon_for(path, os.path.isdir(path), 18))
+        it.setIcon(icon_for(path, os.path.isdir(path), 20))
         it.setSizeHint(QSize(0, 26))
         self.side_list.addItem(it)
         return it
@@ -2441,6 +3307,15 @@ class Explorer(QMainWindow):
             self.cascade.apply_theme(c)
         except AttributeError:
             pass
+        try:
+            self.dual.apply_theme(c)
+        except AttributeError:
+            pass
+        try:
+            self.computer.apply_theme(c)
+        except AttributeError:
+            pass
+        self._sync_dual_button()
         self._sync_view_buttons()
         self._sync_preview_toggle()
 
@@ -2552,11 +3427,7 @@ class Explorer(QMainWindow):
             if os.path.isdir(path):
                 self.request_preview(path, force=True)
             else:
-                ext = os.path.splitext(path)[1].lower()
-                if ext in IMAGE_EXTS:
-                    self.preview.show_image(path)
-                else:
-                    self.preview.show_file(path)
+                self._dispatch_preview(path)
         except Exception:
             pass
 
@@ -2634,6 +3505,7 @@ class Explorer(QMainWindow):
         act("Ctrl+R", self.refresh_drives)
         act("F1", self.action_about)
         act("F12", self.toggle_preview)
+        act("Ctrl+Shift+D", self.toggle_dual)
         act("Ctrl+Alt+T", self.toggle_theme)
 
     # ---------------- 导航
@@ -2641,6 +3513,10 @@ class Explorer(QMainWindow):
     def navigate(self, path: str, push_history=True, from_paste=False):
         if not path:
             return
+        if path == COMPUTER_TOKEN:
+            self.show_computer(push_history=push_history)
+            return
+        self._on_computer = False
         path = os.path.expandvars(os.path.expanduser(path))
         if not os.path.isabs(path):
             path = os.path.join(self.cwd, path)
@@ -2664,6 +3540,11 @@ class Explorer(QMainWindow):
         self.refresh()
 
     def refresh(self):
+        if getattr(self, "_on_computer", False):
+            self.computer.reload()
+            self.computer.apply_theme(getattr(self, "_c", THEMES["light"]))
+            self.status_label.setText(f"{self.computer.row_count()} 个分区")
+            return
         res = scan_dir(self.cwd, show_hidden=self.show_hidden)
         if res.error:
             self.stack.setCurrentWidget(self._empty_widget)
@@ -2692,10 +3573,33 @@ class Explorer(QMainWindow):
         if p:
             self.navigate(p, push_history=False)
 
+    def show_computer(self, push_history: bool = True):
+        """「此电脑」盘符页：盘符根再往上的那一层。"""
+        self.computer.reload()
+        try:
+            self.computer.apply_theme(getattr(self, "_c", THEMES["light"]))
+        except (AttributeError, RuntimeError):
+            pass
+        self._on_computer = True
+        self.stack.setCurrentWidget(self.computer)
+        self.path_edit.setText("此电脑")
+        self.setWindowTitle(f"此电脑 — {APP_NAME} {APP_VERSION}")
+        self.status_label.setText(f"{self.computer.row_count()} 个分区")
+        if push_history:
+            self.history.push(COMPUTER_TOKEN)
+        self._update_crumbs()
+        self._update_nav_buttons()
+        if self.preview_enabled:
+            self.preview.show_placeholder()
+
     def go_up(self):
-        parent = os.path.dirname(self.cwd.rstrip("/\\"))
-        if parent and parent != self.cwd:
+        # 盘符根上不再"上一级"（以前会算出 "C:"，再拼成 C://C: 报路径不存在），
+        # 而是进「此电脑」选盘符页
+        parent = parent_dir(self.cwd)
+        if parent:
             self.navigate(parent)
+        else:
+            self.show_computer()
 
     def dialog_goto(self):
         dlg = GoToDialog(self.cwd, self)
@@ -2707,11 +3611,27 @@ class Explorer(QMainWindow):
     def _update_nav_buttons(self):
         self.btn_back.setEnabled(self.history.can_back)
         self.btn_fwd.setEnabled(self.history.can_forward)
-        self.btn_up.setEnabled(os.path.dirname(self.cwd.rstrip("/\\")) != self.cwd)
+        # 盘符根也能往上（去"此电脑"），只有已经在盘符页时才禁用
+        self.btn_up.setEnabled(bool(parent_dir(self.cwd))
+                               or not getattr(self, "_on_computer", False))
 
     # ---------------- 面包屑
 
     def _update_crumbs(self):
+        if getattr(self, "_on_computer", False):
+            while self.crumb_layout.count():
+                it = self.crumb_layout.takeAt(0)
+                w = it.widget()
+                if w:
+                    w.deleteLater()
+            c = getattr(self, "_c", THEMES["light"])
+            b = QPushButton("此电脑")
+            b.setFlat(True)
+            b.setStyleSheet(f"QPushButton{{border:none;background:transparent;"
+                            f"color:{c['fg']};padding:3px 5px;}}")
+            self.crumb_layout.addWidget(b)
+            self.crumb_layout.addStretch()
+            return
         while self.crumb_layout.count():
             it = self.crumb_layout.takeAt(0)
             w = it.widget()
@@ -2923,6 +3843,11 @@ class Explorer(QMainWindow):
         # 用户进来后仍可点右下角按钮或按 F12 手动打开。
         if mode == self.VIEW_CASCADE and self.preview_enabled:
             self.toggle_preview()
+            # 记一笔"这是自动收起的"：之后在级联里选中视频/音频/文本，
+            # 可以自动再打开，让预览的表现和别的视图一致
+            self._cascade_auto_closed = True
+        elif mode != self.VIEW_CASCADE:
+            self._cascade_auto_closed = False
         self._sync_view_buttons()
 
         self.list_table.setColumnHidden(1, mode != self.VIEW_DETAIL)
@@ -3230,6 +4155,10 @@ class Explorer(QMainWindow):
         self.show_hidden = not self.show_hidden
         self.statusBar().showMessage(
             "已显示隐藏项目" if self.show_hidden else "已隐藏隐藏项目", 2500)
+        try:
+            self.dual.set_show_hidden(self.show_hidden)
+        except RuntimeError:
+            pass
         self.refresh()
 
     def action_properties(self):
@@ -3267,6 +4196,11 @@ class Explorer(QMainWindow):
                     self.action_show_hidden)
         m.addAction("预览窗格" + ("  ✓" if self.preview_enabled else ""),
                     self.toggle_preview)
+        m.addAction("双栏模式" + ("  ✓" if self.dual.isVisible() else ""),
+                    self.toggle_dual)
+        if self.dual.isVisible():
+            m.addAction("复制所选到右栏", self.action_copy_to_dual)
+            m.addAction("移动所选到右栏", self.action_move_to_dual)
         m.addAction("属性", self.action_properties)
         m.addSeparator()
         m.addAction(f"关于 {APP_NAME}", self.action_about)
@@ -3306,6 +4240,9 @@ class Explorer(QMainWindow):
             m.addAction("删除", self.action_delete)
             m.addSeparator()
             m.addAction("复制路径", lambda: self._copy_text(path))
+            if self.dual.isVisible():
+                m.addAction("复制到右栏", self.action_copy_to_dual)
+                m.addAction("移动到右栏", self.action_move_to_dual)
             # 收藏夹（只对文件夹有意义）
             if os.path.isdir(path):
                 if path in load_favorites():
@@ -3352,13 +4289,24 @@ class Explorer(QMainWindow):
     def _on_cascade_selection(self, path: str):
         if path:
             self.update_status()
-        if not self.preview_enabled:
+        if not path:
+            if self.preview_enabled:
+                self.preview.show_placeholder()
             return
-        if path:
-            self.request_preview(path)
-            self._fit_preview_width(path)
-        else:
-            self.preview.show_placeholder()
+
+        # 级联默认会把预览收起（列要横着摆）。但选中视频/音频/文本时，
+        # 收起就等于"什么都看不到"——这时自动把它打开，表现和别的视图一致。
+        if not self.preview_enabled:
+            if self._cascade_auto_closed and preview_kind(path) in ("video", "audio", "text"):
+                self.toggle_preview()      # 打开预览（内部会按当前选中项渲染）
+                # 再按这次点中的文件强制渲染一遍并按类型定宽：
+                # 自动打开时 selected_paths() 可能还没跟上，别被它带偏
+                self.request_preview(path, force=True)
+                self._fit_preview_width(path)
+            return
+
+        self.request_preview(path)
+        self._fit_preview_width(path)
 
     def _cascade_context_menu(self, global_pos):
         sel = self.cascade.selected_paths()
@@ -3405,13 +4353,25 @@ class Explorer(QMainWindow):
     def _on_copy_done(self, ok, bad):
         self.progress.setVisible(False)
         self.cut.clear()
-        self.statusBar().showMessage(f"复制完成：成功 {ok} 项，失败 {bad} 项", 5000)
+        kind = getattr(self, "_op_kind", "复制")
+        self._op_kind = "复制"
+        self.statusBar().showMessage(f"{kind}完成：成功 {ok} 项，失败 {bad} 项", 5000)
         self.refresh()
+        self._refresh_dual()
+
+    def _refresh_dual(self):
+        """右栏开着就跟着刷新（复制/移动后两边列表都要更新）。"""
+        try:
+            if self.dual.isVisible():
+                self.dual.reload()
+        except RuntimeError:
+            pass
 
     def copy_paths(self, sources, dest):
         if not sources:
             return
         dest = os.path.abspath(dest)
+        self._op_kind = "复制"
         self.worker.do_copy(list(sources), dest)
 
     def move_paths(self, sources, dest):
@@ -3430,6 +4390,7 @@ class Explorer(QMainWindow):
         self.statusBar().showMessage(
             f"移动完成：成功 {moved} 项，失败 {failed} 项", 5000)
         self.refresh()
+        self._refresh_dual()
 
     # ---------------- 杂项
 

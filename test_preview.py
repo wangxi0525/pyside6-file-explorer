@@ -114,7 +114,8 @@ def main():
 
     check("预览面板已创建", hasattr(w, "preview"))
     check("预览默认开启", w.preview_enabled)
-    check("splitter 有三栏", w.splitter.count() == 3, str(w.splitter.count()))
+    check("splitter 有四栏（含隐藏的双栏右窗格）",
+          w.splitter.count() == 4, str(w.splitter.count()))
 
     # 选中一个文件夹
     w.set_view(w.VIEW_ICON)

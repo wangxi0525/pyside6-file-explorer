@@ -1,0 +1,662 @@
+# -*- coding: utf-8 -*-
+"""ball_mode.py —— 悬浮球模式
+
+把 QtExplorer 主窗口收成一个常驻桌面的悬浮球：
+
+    启动 ──▶ 只有一颗球（主窗口不出现）
+    单击 ──▶ 主窗口贴着球弹出
+    再单击 / 点窗口关闭按钮 ──▶ 主窗口收回，进程继续在球里待命
+    右键球 / 托盘 ──▶ 大小、自动收起、退出
+
+本模块不修改 main_window.py 的任何逻辑，只在外围接管「显示 / 隐藏 / 定位」。
+设置写在 %APPDATA%/QtExplorer/ball.json，与主题文件同一目录，保持工程原有习惯。
+"""
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+from ctypes import wintypes
+
+from PySide6.QtCore import QEvent, QObject, QPoint, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import (
+    QBrush,
+    QColor,
+    QCursor,
+    QGuiApplication,
+    QIcon,
+    QLinearGradient,
+    QPainter,
+    QPen,
+    QPixmap,
+)
+from PySide6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QMenu,
+    QSystemTrayIcon,
+    QWidget,
+)
+
+IS_WINDOWS = os.name == "nt"
+
+SHADOW_MARGIN = 18          # 给球体投影预留的边距
+MIN_SIZE, MAX_SIZE = 44, 112
+DEFAULT_SIZE = 64
+SIZE_PRESETS = (("小", 48), ("中", DEFAULT_SIZE), ("大", 84))
+
+# 与工程主体配色保持一致（light 主题 accent / accent2）
+ACCENT = "#1565C0"
+ACCENT2 = "#64B5F6"
+BORDER = "#DDE3E9"
+
+DEFAULTS = {
+    "x": None, "y": None,        # 球的屏幕坐标（None = 首次启动靠右居中）
+    "size": DEFAULT_SIZE,
+    "win_w": 1180, "win_h": 720,
+    "autohide": False,           # 点击窗口外部自动收起
+    "ball_visible": True,
+}
+
+
+# --------------------------------------------------------------------- 设置读写
+
+
+def settings_path() -> str:
+    base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    folder = os.path.join(base, "QtExplorer")
+    try:
+        os.makedirs(folder, exist_ok=True)
+    except OSError:
+        pass
+    return os.path.join(folder, "ball.json")
+
+
+def load_settings() -> dict:
+    data = dict(DEFAULTS)
+    try:
+        with open(settings_path(), encoding="utf-8") as f:
+            loaded = json.load(f)
+        if isinstance(loaded, dict):
+            data.update({k: v for k, v in loaded.items() if k in DEFAULTS})
+    except (OSError, ValueError):
+        pass
+    return data
+
+
+def save_settings(data: dict) -> None:
+    try:
+        with open(settings_path(), "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except OSError:
+        pass
+
+
+# --------------------------------------------------------------------- 单实例唤起
+
+
+_WM_SHOW = [0]
+
+
+def wm_show_message() -> int:
+    """注册一个自定义消息，用于唤醒已在运行的实例。"""
+    if not IS_WINDOWS:
+        return 0
+    if not _WM_SHOW[0]:
+        try:
+            _WM_SHOW[0] = int(ctypes.windll.user32.RegisterWindowMessageW("QtExplorerBallShow"))
+        except Exception:
+            _WM_SHOW[0] = 0
+    return _WM_SHOW[0]
+
+
+def activate_running_instance() -> bool:
+    """重复启动时，让已在运行的实例把主窗口弹出来（而不是无声退出）。"""
+    if not IS_WINDOWS:
+        return False
+    msg = wm_show_message()
+    if not msg:
+        return False
+    try:
+        from main_window import APP_NAME
+    except Exception:
+        APP_NAME = "Qt 资源管理器"
+
+    user32 = ctypes.windll.user32
+    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    posted = []
+
+    def cb(hwnd, _lparam):
+        buf = ctypes.create_unicode_buffer(256)
+        user32.GetWindowTextW(hwnd, buf, 256)
+        # 球窗口标题固定为 QtExplorerBall；主窗口标题里含 APP_NAME
+        if "QtExplorerBall" in buf.value or APP_NAME in buf.value:
+            user32.PostMessageW(hwnd, msg, 0, 0)
+            posted.append(hwnd)
+        return True
+
+    user32.EnumWindows(WNDENUMPROC(cb), 0)
+    return bool(posted)
+
+
+def _force_foreground(widget: QWidget) -> None:
+    """Windows 前台锁：从后台线程弹窗时，SetForegroundWindow 会被忽略。"""
+    if not IS_WINDOWS:
+        return
+    try:
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        hwnd = int(widget.winId())
+        fg = user32.GetForegroundWindow()
+        cur = kernel32.GetCurrentThreadId()
+        other = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+        if other and other != cur:
+            user32.AttachThreadInput(cur, other, True)
+            user32.SetForegroundWindow(hwnd)
+            user32.AttachThreadInput(cur, other, False)
+        else:
+            user32.SetForegroundWindow(hwnd)
+    except Exception:
+        pass
+
+
+# --------------------------------------------------------------------- 悬浮球控件
+
+
+class BallWidget(QWidget):
+    """圆形悬浮球：拖动移动、单击弹出、滚轮缩放、右键菜单。"""
+
+    clicked = Signal()
+    rightClicked = Signal(QPoint)
+    sizeChanged = Signal(int)
+    showRequested = Signal()          # 收到其它实例的「唤起」消息
+
+    def __init__(self, icon: QIcon, size: int = DEFAULT_SIZE, parent=None):
+        super().__init__(parent)
+        self.setWindowFlags(
+            Qt.FramelessWindowHint
+            | Qt.WindowStaysOnTopHint
+            | Qt.Tool
+            | Qt.WindowDoesNotAcceptFocus
+        )
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.setCursor(QCursor(Qt.OpenHandCursor))
+        self.setToolTip("单击打开资源管理器 · 拖动移动 · 滚轮缩放 · 右键更多")
+        # 供重复启动时按标题定位（球是无边框窗口，标题不可见）
+        self.setWindowTitle("QtExplorerBall")
+
+        self._size = max(MIN_SIZE, min(MAX_SIZE, int(size)))
+        self._icon = icon
+        self._icon_pm = icon.pixmap(QSize(256, 256)) if not icon.isNull() else QPixmap()
+        self._hover = 0.0
+        self._pressed = False
+        self._active = False
+        self._press_pos: QPoint | None = None
+        self._offset: QPoint | None = None
+        self._dragging = False
+
+        self._hover_timer = QTimer(self)
+        self._hover_timer.setInterval(16)
+        self._hover_timer.timeout.connect(self._step_hover)
+
+        self._apply_size()
+
+    # ---------------------------------------------------------- 尺寸
+    def _apply_size(self) -> None:
+        total = self._size + SHADOW_MARGIN * 2
+        self.setFixedSize(total, total)
+        self.update()
+
+    @property
+    def ball_size(self) -> int:
+        return self._size
+
+    def set_ball_size(self, size: int) -> None:
+        size = max(MIN_SIZE, min(MAX_SIZE, int(size)))
+        if size == self._size:
+            return
+        self._size = size
+        self._apply_size()
+        self.sizeChanged.emit(size)
+
+    def set_active(self, active: bool) -> None:
+        if active != self._active:
+            self._active = active
+            self.update()
+
+    # ---------------------------------------------------------- 动效
+    def _step_hover(self) -> None:
+        target = 1.0 if (self.underMouse() and not self._dragging) else 0.0
+        delta = 0.12 if target > self._hover else -0.12
+        self._hover += delta
+        if abs(target - self._hover) < 0.02:
+            self._hover = target
+            self._hover_timer.stop()
+        self.update()
+
+    def enterEvent(self, event):  # noqa: N802
+        if not self._hover_timer.isActive():
+            self._hover_timer.start()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):  # noqa: N802
+        self._pressed = False
+        super().leaveEvent(event)
+
+    # ---------------------------------------------------------- 绘制
+    def paintEvent(self, event):  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        p.setPen(Qt.NoPen)
+
+        # 柔和投影：多层同心椭圆（比 QGraphicsDropShadowEffect 在透明窗口上更稳）
+        cx = self.width() / 2
+        cy = self.height() / 2 + max(2.0, self._size * 0.06)
+        radius = self._size / 2
+        layers = 12
+        for i in range(layers):
+            t = i / (layers - 1)
+            grow = radius * (1 + 0.36 * t)
+            alpha = int(32 * (1 - t) ** 1.7)
+            if alpha <= 0:
+                continue
+            p.setBrush(QColor(20, 30, 55, alpha))
+            p.drawEllipse(QRectF(cx - grow, cy - grow, grow * 2, grow * 2))
+
+        puck = QRectF(cx - radius, cy - radius - max(2.0, self._size * 0.06),
+                      radius * 2, radius * 2)
+
+        # 球体：白瓷质感（悬停时整体提亮）
+        lift = int(26 * self._hover)
+        grad = QLinearGradient(puck.topLeft(), puck.bottomLeft())
+        grad.setColorAt(0.0, QColor(255, 255, 255))
+        grad.setColorAt(1.0, QColor(232, 238, 246).lighter(100 + lift))
+        if self._pressed:
+            grad.setColorAt(0.0, QColor(240, 244, 250))
+            grad.setColorAt(1.0, QColor(218, 226, 238))
+        p.setBrush(QColor("#FFFFFF"))          # 实色兜底
+        p.drawEllipse(puck)
+        p.setBrush(QBrush(grad))
+        p.drawEllipse(puck)
+
+        # 描边
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(QColor(0, 0, 0, 26), 1))
+        p.drawEllipse(puck.adjusted(0.5, 0.5, -0.5, -0.5))
+
+        # 主窗口已弹出时，加一圈强调环
+        if self._active:
+            p.setPen(QPen(QColor(100, 181, 246, 210), max(1.6, self._size * 0.022)))
+            p.drawEllipse(puck.adjusted(1.5, 1.5, -1.5, -1.5))
+        p.setPen(Qt.NoPen)
+
+        # 应用图标
+        if not self._icon_pm.isNull():
+            side = self._size * 0.56
+            target = QRectF(puck.center().x() - side / 2, puck.center().y() - side / 2, side, side)
+            p.drawPixmap(target, self._icon_pm, QRectF(self._icon_pm.rect()))
+
+    # ---------------------------------------------------------- 鼠标
+    def mousePressEvent(self, event):  # noqa: N802
+        if event.button() == Qt.LeftButton:
+            self._press_pos = event.globalPosition().toPoint()
+            self._offset = self._press_pos - self.frameGeometry().topLeft()
+            self._dragging = False
+            self._pressed = True
+            self.setCursor(QCursor(Qt.ClosedHandCursor))
+            self.update()
+            event.accept()
+        elif event.button() == Qt.RightButton:
+            self.rightClicked.emit(event.globalPosition().toPoint())
+            event.accept()
+
+    def mouseMoveEvent(self, event):  # noqa: N802
+        if self._press_pos is None or self._offset is None:
+            return
+        gp = event.globalPosition().toPoint()
+        if not self._dragging and (gp - self._press_pos).manhattanLength() > 6:
+            self._dragging = True
+        if self._dragging:
+            self.move(gp - self._offset)
+            self._clamp_to_screen()
+        event.accept()
+
+    def mouseReleaseEvent(self, event):  # noqa: N802
+        if event.button() != Qt.LeftButton:
+            return
+        self._pressed = False
+        self.setCursor(QCursor(Qt.OpenHandCursor))
+        was_dragging = self._dragging
+        self._press_pos = None
+        self._offset = None
+        self._dragging = False
+        self.update()
+        if was_dragging:
+            self._snap_to_edge()
+        else:
+            self.clicked.emit()            # 单击 —— 弹出 / 收起
+        event.accept()
+
+    def mouseDoubleClickEvent(self, event):  # noqa: N802
+        event.accept()                     # 双击不额外弹菜单，避免抖动
+
+    def wheelEvent(self, event):  # noqa: N802
+        delta = event.angleDelta().y()
+        if delta:
+            self.set_ball_size(self._size + (4 if delta > 0 else -4))
+            event.accept()
+
+    # ---------------------------------------------------------- 原生消息
+    def nativeEvent(self, event_type, message):  # noqa: N802
+        """接收其它实例 PostMessage 过来的「唤起」消息。"""
+        if IS_WINDOWS:
+            try:
+                msg = wintypes.MSG.from_address(int(message))
+                if msg.message and msg.message == wm_show_message():
+                    self.showRequested.emit()
+                    return True, 0
+            except Exception:
+                pass
+        return super().nativeEvent(event_type, message)
+
+    # ---------------------------------------------------------- 位置
+    def _screen_rect(self):
+        center = self.geometry().center()
+        screen = QGuiApplication.screenAt(center) or QGuiApplication.primaryScreen()
+        return screen.availableGeometry()
+
+    def _clamp_to_screen(self) -> None:
+        avail = self._screen_rect()
+        x = min(max(self.x(), avail.left() - SHADOW_MARGIN),
+                avail.right() - self.width() + SHADOW_MARGIN)
+        y = min(max(self.y(), avail.top() - SHADOW_MARGIN),
+                avail.bottom() - self.height() + SHADOW_MARGIN)
+        self.move(x, y)
+
+    def _snap_to_edge(self) -> None:
+        avail = self._screen_rect()
+        margin = 4
+        if self.x() + self.width() / 2 < avail.center().x():
+            self.move(avail.left() - SHADOW_MARGIN + margin, self.y())
+        else:
+            self.move(avail.right() - self.width() + SHADOW_MARGIN - margin, self.y())
+        self._clamp_to_screen()
+
+    def move_to(self, x: int, y: int) -> None:
+        self.move(int(x), int(y))
+        self._clamp_to_screen()
+
+    def place_default(self) -> None:
+        """首次启动：靠屏幕右侧、垂直居中。"""
+        avail = self._screen_rect()
+        self.move_to(avail.right() - self.width() + SHADOW_MARGIN - 4,
+                     avail.center().y() - self.height() // 2)
+
+
+# --------------------------------------------------------------------- 控制器
+
+
+class BallController(QObject):
+    """把主窗口托在悬浮球后面：只负责显示 / 隐藏 / 定位 / 退出。"""
+
+    def __init__(self, app: QApplication, window: QWidget, icon: QIcon):
+        super().__init__()
+        self.app = app
+        self.win = window
+        self.icon = icon
+        self.settings = load_settings()
+        self._quitting = False
+
+        app.setQuitOnLastWindowClosed(False)
+
+        self.ball = BallWidget(icon, int(self.settings.get("size") or DEFAULT_SIZE))
+        self.ball.clicked.connect(self.toggle_window)
+        self.ball.rightClicked.connect(self.show_ball_menu)
+        self.ball.sizeChanged.connect(self._on_ball_resized)
+        self.ball.showRequested.connect(self.show_window)
+
+        self.win.installEventFilter(self)
+        app.installEventFilter(self)      # 还要看 QMenu 的 Show（主菜单里的"退出"要改道）
+        app.focusChanged.connect(self._on_focus_changed)
+
+        self.tray = QSystemTrayIcon(icon, self)
+        self.tray.setToolTip("Qt 资源管理器 · 悬浮球")
+        self.tray.activated.connect(self._on_tray_activated)
+        self.tray.setContextMenu(self._build_tray_menu())
+        self.tray.show()
+
+    # ---------------------------------------------------------- 启动
+    def start(self) -> None:
+        # 先定位再显示，避免球在 (0,0) 闪一下
+        x, y = self.settings.get("x"), self.settings.get("y")
+        if isinstance(x, int) and isinstance(y, int):
+            self.ball.move_to(x, y)
+        else:
+            self.ball.place_default()
+        if not self.settings.get("ball_visible", True):
+            self.ball.hide()
+        else:
+            self.ball.show()
+            self.ball.raise_()
+        self.win.hide()
+        self.ball.set_active(False)
+
+    # ---------------------------------------------------------- 显示 / 收起
+    def is_window_on_top(self) -> bool:
+        """主窗口现在是不是"最上层"（前台窗口）。
+
+        被别的窗口盖住、或者已最小化，都算不在最上层——这时点球应该把它
+        提到前面，而不是当成"再点一次收起"直接藏起来。
+        """
+        if not self.win.isVisible() or self.win.isMinimized():
+            return False
+        if IS_WINDOWS:
+            try:
+                return (ctypes.windll.user32.GetForegroundWindow()
+                        == int(self.win.winId()))
+            except Exception:
+                pass
+        return self.win.isActiveWindow()
+
+    def raise_window(self) -> None:
+        """把已经开着的窗口提到最前，但**不改位置**（不是重新贴球弹出）。"""
+        self.win.show()
+        self.win.raise_()
+        self.win.activateWindow()
+        _force_foreground(self.win)
+        self.ball.set_active(True)
+
+    def toggle_window(self) -> None:
+        """点球：没开就贴球弹出；开着但在后面就提到最前；在最前才收起。"""
+        if not self.win.isVisible():
+            self.show_window()
+        elif not self.is_window_on_top():
+            self.raise_window()
+        else:
+            self.hide_window()
+
+    def show_window(self) -> None:
+        if self.win.isMinimized():
+            self.win.showNormal()
+        elif not self.win.isMaximized():
+            self._position_window()
+        self.win.show()
+        self.win.raise_()
+        self.win.activateWindow()
+        _force_foreground(self.win)
+        self.ball.set_active(True)
+
+    def hide_window(self) -> None:
+        self._remember_window_size()
+        self.win.hide()
+        self.ball.set_active(False)
+        self._save()
+
+    def _position_window(self) -> None:
+        """贴着球弹出：球在右半屏就摆在左侧，反之摆在右侧，并全程夹在工作区内。"""
+        screen = QGuiApplication.screenAt(self.ball.geometry().center())
+        if screen is None:
+            screen = QGuiApplication.primaryScreen()
+        avail = screen.availableGeometry()
+
+        want_w = int(self.settings.get("win_w") or 1180)
+        want_h = int(self.settings.get("win_h") or 720)
+        self.win.resize(min(want_w, avail.width() - 24), min(want_h, avail.height() - 24))
+        size = self.win.size()
+        if size.width() > avail.width() or size.height() > avail.height():
+            self.win.resize(min(size.width(), avail.width() - 8),
+                            min(size.height(), avail.height() - 8))
+            size = self.win.size()
+
+        ball = self.ball.geometry()
+        gap = 10
+        if ball.center().x() < avail.center().x():
+            x = ball.right() + gap
+        else:
+            x = ball.left() - size.width() - gap
+        x = max(avail.left() + 8, min(x, avail.right() - size.width() - 8))
+
+        y = ball.center().y() - int(size.height() * 0.28)
+        y = max(avail.top() + 8, min(y, avail.bottom() - size.height() - 8))
+        self.win.move(x, y)
+
+    def _remember_window_size(self) -> None:
+        if self.win.isMaximized() or not self.win.isVisible():
+            return
+        self.settings["win_w"] = self.win.width()
+        self.settings["win_h"] = self.win.height()
+
+    # ---------------------------------------------------------- 关闭拦截
+    def eventFilter(self, obj, event):  # noqa: N802
+        try:
+            etype = event.type()
+            if obj is self.win:
+                if etype == QEvent.Close and not self._quitting:
+                    # 点关闭按钮 = 收回球里，不退出进程，后台线程保持存活
+                    event.ignore()
+                    self.hide_window()
+                    return True
+            elif etype == QEvent.Show and isinstance(obj, QMenu) and obj.parent() is self.win:
+                # 主菜单里的"退出"原本连的是 self.close（现在等于"收回球里"），
+                # 菜单是每次临时新建的，只能在弹出时改道到真正的退出。
+                self._rewire_quit_actions(obj)
+        except RuntimeError:
+            # 过滤器期间控件可能已被销毁
+            return False
+        return super().eventFilter(obj, event)
+
+    def _rewire_quit_actions(self, menu: QMenu) -> None:
+        for act in menu.actions():
+            if act.text().replace("&", "").strip() != "退出":
+                continue
+            if act.property("_ball_rewired"):
+                continue
+            act.setProperty("_ball_rewired", True)
+            try:
+                act.triggered.disconnect()
+            except (RuntimeError, TypeError):
+                pass
+            act.triggered.connect(self.quit)
+
+    # ---------------------------------------------------------- 自动收起（可选）
+    def _on_focus_changed(self, _old, _new) -> None:
+        if not self.settings.get("autohide") or not self.win.isVisible():
+            return
+        QTimer.singleShot(150, self._maybe_autohide)
+
+    def _maybe_autohide(self) -> None:
+        if self._quitting or not self.win.isVisible():
+            return
+        if self.app.activeModalWidget() is not None:
+            return
+        widget = self.app.focusWidget()
+        current = widget.window() if widget else self.app.activeWindow()
+        if current is None or current is self.win:
+            return
+        if isinstance(current, (QMenu, QDialog)):
+            return
+        self.hide_window()
+
+    # ---------------------------------------------------------- 托盘
+    def _build_tray_menu(self) -> QMenu:
+        menu = QMenu()
+        menu.addAction("打开资源管理器", self.show_window)
+        menu.addAction("隐藏悬浮球", self.toggle_ball_visible)
+        self._act_autohide = menu.addAction("点击外部自动收起")
+        self._act_autohide.setCheckable(True)
+        self._act_autohide.setChecked(bool(self.settings.get("autohide")))
+        self._act_autohide.triggered.connect(self._toggle_autohide)
+        menu.addSeparator()
+        menu.addAction("退出", self.quit)
+        return menu
+
+    def _on_tray_activated(self, reason) -> None:
+        if reason == QSystemTrayIcon.DoubleClick:
+            self.toggle_window()
+
+    def toggle_ball_visible(self) -> None:
+        visible = not self.ball.isVisible()
+        self.settings["ball_visible"] = visible
+        if visible:
+            self.ball.show()
+            self.ball.raise_()
+        else:
+            self.ball.hide()
+        self._save()
+
+    def _toggle_autohide(self, checked: bool) -> None:
+        self.settings["autohide"] = bool(checked)
+        if hasattr(self, "_act_autohide"):
+            self._act_autohide.setChecked(bool(checked))
+        self._save()
+
+    # ---------------------------------------------------------- 球的右键菜单
+    def show_ball_menu(self, global_pos: QPoint) -> None:
+        menu = QMenu()
+        menu.addAction("打开资源管理器", self.show_window)
+
+        size_menu = menu.addMenu("悬浮球大小")
+        for label, value in SIZE_PRESETS:
+            act = size_menu.addAction(label)
+            act.setCheckable(True)
+            act.setChecked(abs(self.ball.ball_size - value) <= 3)
+            act.triggered.connect(lambda _c=False, v=value: self.ball.set_ball_size(v))
+
+        act_auto = menu.addAction("点击外部自动收起")
+        act_auto.setCheckable(True)
+        act_auto.setChecked(bool(self.settings.get("autohide")))
+        act_auto.triggered.connect(self._toggle_autohide)
+
+        menu.addAction("重置悬浮球位置", lambda: (self.ball.place_default(), self._save()))
+        menu.addSeparator()
+        menu.addAction("隐藏悬浮球（托盘可找回）", self.toggle_ball_visible)
+        menu.addAction("退出", self.quit)
+        menu.exec(global_pos)
+
+    # ---------------------------------------------------------- 设置 / 退出
+    def _on_ball_resized(self, size: int) -> None:
+        self.settings["size"] = int(size)
+        self._save()
+
+    def _save(self) -> None:
+        self.settings["x"] = self.ball.x()
+        self.settings["y"] = self.ball.y()
+        self.settings["size"] = self.ball.ball_size
+        self._remember_window_size()
+        save_settings(self.settings)
+
+    def quit(self) -> None:
+        self._quitting = True
+        self._save()
+        try:
+            self.tray.hide()
+        except Exception:
+            pass
+        try:
+            self.win.close()        # 真正关闭：让 closeEvent 停掉后台线程
+        except Exception:
+            pass
+        self.ball.hide()
+        self.app.quit()

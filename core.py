@@ -175,6 +175,34 @@ def icon_for(path: str, is_dir: bool, size: int = 48) -> QIcon:
     return icon
 
 
+def drive_system_icon(root: str) -> QIcon:
+    """盘符的系统图标（和资源管理器「此电脑」里一模一样）。
+
+    不能复用 icon_for：那里把"所有文件夹"缓存成同一个图标，
+    C:、光驱、U 盘会全变成一个样；盘符必须按 root 单独问 Shell。
+    取不到时返回空 QIcon，由调用方回退到自绘图标。
+    """
+    key = ("drive", root.lower())
+    hit = _icon_cache.get(key)
+    if hit is not None:
+        return hit
+
+    icon = None
+    prov = _get_icon_provider()
+    if prov is not None:
+        try:
+            from PySide6.QtCore import QFileInfo
+            icon = prov.icon(QFileInfo(root))
+            if icon is not None and icon.isNull():
+                icon = None
+        except Exception:
+            icon = None
+    if icon is None:
+        icon = QIcon()
+    _icon_cache[key] = icon
+    return icon
+
+
 def is_hidden(path: str, name: str) -> bool:
     if name.startswith("."):
         return True
@@ -262,6 +290,31 @@ class Worker(QThread):
                 bad += 1
         self.copy_sig.finished.emit(ok, bad)
 
+    # -- 移动（跨盘时 shutil.move 内部会退化成 复制+删除）--
+    def do_move(self, sources: list[str], dest_dir: str):
+        if not sources:
+            return
+        self._task = ("move", list(sources), dest_dir)
+        self.start()
+
+    def _run_move(self, sources, dest_dir):
+        total = 0
+        for src in sources:
+            total += _count_files(src)
+        done, ok, bad = 0, 0, 0
+        for src in sources:
+            try:
+                dst = os.path.join(dest_dir, os.path.basename(src.rstrip("/\\")))
+                dst = _unique(dst)
+                self.copy_sig.progress.emit(done, total, os.path.basename(src))
+                count = _count_files(src)
+                shutil.move(src, dst)
+                ok += 1
+                done += count
+            except Exception:
+                bad += 1
+        self.copy_sig.finished.emit(ok, bad)
+
     def run(self):
         if not self._task:
             return
@@ -271,6 +324,8 @@ class Worker(QThread):
                 self._run_delete(a, b)
             elif kind == "copy":
                 self._run_copy(a, b)
+            elif kind == "move":
+                self._run_move(a, b)
         finally:
             self._task = None
 
@@ -419,6 +474,101 @@ def scan_dir(path: str, show_hidden: bool = False, limit: int = 20000) -> DirSca
     return result
 
 
+VIDEO_EXTS = {".mp4", ".mkv", ".avi", ".mov", ".wmv", ".webm", ".m4v",
+              ".flv", ".mpg", ".mpeg", ".ts", ".3gp", ".rmvb", ".ogv"}
+AUDIO_EXTS = {".mp3", ".wav", ".flac", ".aac", ".m4a", ".ogg", ".wma", ".opus",
+              ".aiff", ".aif", ".mid", ".midi", ".amr", ".ape"}
+TEXT_EXTS = {
+    ".txt", ".log", ".md", ".markdown", ".rst", ".ini", ".cfg", ".conf", ".toml",
+    ".json", ".xml", ".yaml", ".yml", ".csv", ".tsv", ".srt", ".ass",
+    ".py", ".pyw", ".js", ".ts", ".jsx", ".tsx", ".c", ".h", ".cpp", ".hpp",
+    ".cs", ".java", ".go", ".rs", ".rb", ".php", ".lua", ".pl", ".sh", ".bat",
+    ".cmd", ".ps1", ".sql", ".html", ".htm", ".css", ".scss", ".vue", ".gitignore",
+    ".env", ".properties", ".gradle", ".cmake", ".make", ".mk", ".patch", ".diff",
+}
+
+
+def preview_kind(path: str) -> str:
+    """这个文件适合哪种预览：video / audio / text / ""（交给调用方按图片或普通文件处理）。
+
+    扩展名不认识时，再嗅一探前 4KB：没有 NUL、且绝大多数是可打印字节，就当文本。
+    这样 .gitignore、无扩展名的配置、自定义后缀也能看内容。
+    """
+    ext = os.path.splitext(path)[1].lower()
+    if ext in VIDEO_EXTS:
+        return "video"
+    if ext in AUDIO_EXTS:
+        return "audio"
+    if ext in TEXT_EXTS:
+        return "text"
+    if ext:
+        return ""
+    # 没有扩展名才去嗅探，避免把 .exe/.zip 这类误当文本
+    try:
+        if os.path.getsize(path) > 2 * 1024 * 1024:
+            return ""
+        with open(path, "rb") as f:
+            head = f.read(4096)
+    except OSError:
+        return ""
+    if not head or b"\x00" in head:
+        return ""
+    printable = sum(1 for b in head if 9 <= b <= 13 or 32 <= b <= 126 or b >= 128)
+    return "text" if printable / len(head) > 0.95 else ""
+
+
+def read_text_preview(path: str, limit: int = 200_000):
+    """读文本文件用于预览。
+
+    返回 (文本, 编码, 是否截断, 错误)。编码按 BOM → UTF-8 → GB18030 → Latin-1 依次尝试，
+    中文 Windows 上的 GBK 文件也能正确显示。
+    """
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as f:
+            raw = f.read(limit + 1)
+    except OSError as e:
+        return "", "", False, str(e)
+
+    truncated = len(raw) > limit or size > len(raw)
+    if len(raw) > limit:
+        raw = raw[:limit]
+    if b"\x00" in raw[:4096]:
+        return "", "", False, "二进制文件，不支持文本预览"
+
+    candidates = []
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        candidates.append("utf-16")
+    elif raw[:3] == b"\xef\xbb\xbf":
+        candidates.append("utf-8-sig")
+    candidates += ["utf-8", "gb18030"]
+    for enc in candidates:
+        try:
+            return raw.decode(enc), enc, truncated, ""
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return raw.decode("latin-1", "replace"), "latin-1", truncated, ""
+
+
+def parent_dir(path: str) -> str:
+    """上一级目录；已经在盘符根（或共享根）时返回空串。
+
+    踩过的坑：os.path.dirname("C:") 返回的是 "C:"（盘符相对路径），
+    再 os.path.abspath 就会拼到**进程当前工作目录**上，
+    表现就是"在 C:// 上点上一级，跳到了莫名其妙的地方"。
+    """
+    if not path:
+        return ""
+    path = os.path.abspath(path)
+    _drive, tail = os.path.splitdrive(path)
+    if not tail.strip("\\/"):
+        return ""
+    parent = os.path.dirname(path.rstrip("\\/"))
+    if len(parent) == 2 and parent.endswith(":"):
+        parent += "\\"
+    return parent if os.path.normcase(parent) != os.path.normcase(path) else ""
+
+
 def unique_name(path: str) -> str:
     return _unique(path)
 
@@ -484,7 +634,10 @@ def list_drives() -> list[DriveInfo]:
         if os.name == "nt":
             # Windows 上 root 形如 "C:/"，统一成反斜杠便于 os.path 使用
             root = root.replace("/", "\\")
-            if len(root) == 3 and root[1] == ":":
+            # 只在"没有尾分隔符"时补一个。旧写法用 len(root)==3 判断，
+            # 而 "C:\" 正好也是 3 个字符，于是补成了 "C:\\"（双反斜杠）：
+            # 导航能凑合，但 QFileInfo/Shell 认不出来，盘符图标会全变空白
+            if root and not root.endswith("\\"):
                 root += "\\"
 
         d = DriveInfo(name=root.rstrip("\\") or root, root=root)

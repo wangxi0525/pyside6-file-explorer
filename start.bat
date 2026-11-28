@@ -2,6 +2,12 @@
 setlocal
 cd /d "%~dp0"
 
+REM ================= usage =================
+REM   start.bat              floating ball mode (default)
+REM   start.bat --window     classic window mode: open the main window on start
+REM   start.bat --console    keep the console window for debugging
+REM   start.bat --check      print interpreter / dependency info, do not launch
+
 REM ================= locate a Python interpreter =================
 set "PY="
 
