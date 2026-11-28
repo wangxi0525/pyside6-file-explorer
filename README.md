@@ -2,7 +2,7 @@
 
 一个用 Qt（PySide6）实现的桌面文件管理器，功能对齐 Windows 资源管理器。
 
-**当前版本：2.0**
+**当前版本：2.1**
 
 ![悬浮球](shot_ball_mode.png)
 
@@ -23,6 +23,14 @@
 ![级联视图（夜间）](shot_cascade_dark.png)
 
 ## 更新日志
+
+### 2.1
+- **记住上次打开的位置和显示模式**：下次启动直接回到上次浏览的目录，
+  大图标 / 列表 / 详情 / 级联四种模式和排序方式（名称/大小/类型/时间、升降序）也一并恢复
+  - 存在 `%APPDATA%\QtExplorer\state.json`，和 `theme.json` 分开，互不覆盖
+  - 上次的目录被删了、盘符没插上，会自动退回主目录，不会卡在"路径不存在"
+  - 从命令行/快捷方式带路径启动时，**传进来的路径优先**，不影响记忆值
+  - 导航、切视图、改排序时顺手写盘，不用等退出（悬浮球模式下窗口是"隐藏"而非关闭）
 
 ### 2.0
 - **新增双栏模式**（`Ctrl+Shift+D` / 工具栏最右侧按钮 / 主菜单「双栏模式」）
@@ -383,7 +391,9 @@ file_explorer/
 ├── test_preview_width.py # 预览窗格宽度约束测试（1/3 规则，6 项）
 ├── test_dual_pane.py # 双栏模式测试（32 项：开关、互拷、拖放、地址栏）
 ├── test_drives_page.py # 「此电脑」盘符页测试（23 项，左右两栏）
-├── test_cascade_width.py # 级联列宽分配测试（10 项）
+├── test_cascade_width.py # 级联列宽分配测试（12 项）
+├── test_state.py    # 记住上次位置/显示模式测试（15 项）
+├── test_support.py  # 测试公用前置：隔离 %APPDATA%，避免互相污染
 ├── test_preview_media.py # 预览的文本/视频/音频测试（24 项，含真实解码）
 ├── test_sidebar_toggle.py  # 侧栏收起/恢复测试（19 项）
 ├── test_single_instance.py  # 单实例保护验证

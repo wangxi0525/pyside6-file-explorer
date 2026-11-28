@@ -49,7 +49,7 @@ from dual_pane import DualPane
 from computer_page import COMPUTER_TOKEN, ComputerPage
 
 APP_NAME = "Qt 资源管理器"
-APP_VERSION = "2.0"
+APP_VERSION = "2.1"
 
 # 内部拖拽的标记：带这个格式说明是窗口内自己拖自己，
 # 落到文件夹上应当"移动"，而从别的程序拖进来仍然是"复制"。
@@ -67,6 +67,44 @@ def _theme_path() -> str:
     except OSError:
         pass
     return os.path.join(d, "theme.json")
+
+
+def _state_path() -> str:
+    """界面状态文件：%APPDATA%/QtExplorer/state.json
+
+    记的是"上次打开在哪、用哪种显示模式"，跟主题分开存，
+    互不影响（改一个不会把另一个冲掉）。
+    """
+    base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    d = os.path.join(base, "QtExplorer")
+    try:
+        os.makedirs(d, exist_ok=True)
+    except OSError:
+        pass
+    return os.path.join(d, "state.json")
+
+
+def load_state() -> dict:
+    """读取上次的界面状态；读不到或坏了都当成空字典。"""
+    import json
+    try:
+        with open(_state_path(), encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(state: dict) -> None:
+    """写界面状态（与已有内容合并，避免调用方只传一半字段就丢数据）。"""
+    import json
+    merged = load_state()
+    merged.update(state or {})
+    try:
+        with open(_state_path(), "w", encoding="utf-8") as f:
+            json.dump(merged, f, ensure_ascii=False, indent=2)
+    except OSError:
+        pass
 
 
 def load_theme() -> str:
@@ -2300,7 +2338,7 @@ class Explorer(QMainWindow):
         self.worker.copy_sig.finished.connect(self._on_copy_done)
 
         self._build_ui()
-        self.navigate(os.path.expanduser("~"), push_history=True)
+        self._restore_state()
         QTimer.singleShot(60, self._check_empty)
 
     # ---------------- 界面构建
@@ -3508,6 +3546,39 @@ class Explorer(QMainWindow):
         act("Ctrl+Shift+D", self.toggle_dual)
         act("Ctrl+Alt+T", self.toggle_theme)
 
+    # ---------------- 记住上次的位置与显示模式
+
+    def _restore_state(self) -> None:
+        """启动时恢复上次的目录、显示模式和排序。
+
+        目录被删了/盘拔了就回主目录，不让程序卡在"不存在"的路径上。
+        """
+        st = load_state()
+        mode = st.get("view_mode")
+        if mode in (self.VIEW_ICON, self.VIEW_LIST,
+                    self.VIEW_DETAIL, self.VIEW_CASCADE):
+            self.view_mode = int(mode)
+        key = st.get("sort_key")
+        if key in ("name", "size", "mtime", "kind"):
+            self.sort_key = key
+        self.sort_desc = bool(st.get("sort_desc", False))
+
+        path = st.get("cwd") or ""
+        if not (path and os.path.isdir(path)):
+            path = os.path.expanduser("~")
+        self.navigate(path, push_history=True)
+        # navigate 只负责渲染，列显示/隐藏和视图按钮要再同步一次
+        self.set_view(self.view_mode)
+
+    def _save_state(self) -> None:
+        """把当前位置与显示模式写盘。导航/切视图/改排序时顺手记一笔。"""
+        save_state({
+            "cwd": self.cwd,
+            "view_mode": int(self.view_mode),
+            "sort_key": self.sort_key,
+            "sort_desc": bool(self.sort_desc),
+        })
+
     # ---------------- 导航
 
     def navigate(self, path: str, push_history=True, from_paste=False):
@@ -3538,6 +3609,7 @@ class Explorer(QMainWindow):
         self.path_edit.setText(path)
         self.setWindowTitle(f"{os.path.basename(path) or path} — {APP_NAME} {APP_VERSION}")
         self.refresh()
+        self._save_state()          # 记住这个位置，下次启动直接回来
 
     def refresh(self):
         if getattr(self, "_on_computer", False):
@@ -3779,6 +3851,7 @@ class Explorer(QMainWindow):
             self.sort_desc = False
         self._update_header_labels()
         self.refresh()
+        self._save_state()
 
     def set_sort(self, key: str, desc: bool | None = None):
         """菜单 / 外部入口：指定排序字段，desc 为空时沿用当前方向。"""
@@ -3790,6 +3863,7 @@ class Explorer(QMainWindow):
         self.sort_desc = bool(desc)
         self._update_header_labels()
         self.refresh()
+        self._save_state()
 
     def _update_header_labels(self):
         """表头带上 ▲/▼，同时把排序设置同步给级联视图和图标视图。"""
@@ -3861,6 +3935,7 @@ class Explorer(QMainWindow):
             self.list_table.horizontalHeader().setSectionResizeMode(
                 0, QHeaderView.ResizeMode.Stretch)
         self.refresh()
+        self._save_state()          # 显示模式也一起记住
 
     def _sync_view_buttons(self):
         """高亮当前视图按钮；底色取自当前主题，深色下才不会亮得刺眼。"""
