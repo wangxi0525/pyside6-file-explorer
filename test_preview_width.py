@@ -133,6 +133,24 @@ def main() -> int:
         check("图片预览回落到 1/3 以内",
               sizes[2] <= win.width() // 3 + 8, f"preview={sizes[2]} sizes={sizes}")
 
+        # 窗口变大 / 变小，宽预览要跟着变
+        win.preview.path = None
+        win._dispatch_preview(audio)
+        pump(400)
+        base_w = win.splitter.sizes()[2]
+        win.resize(1500, 760)
+        pump(700)
+        big_w = win.splitter.sizes()[2]
+        check("窗口放大后预览跟着变宽", big_w > base_w + 20,
+              f"{base_w} -> {big_w}")
+        win.resize(1000, 700)
+        pump(700)
+        small_w = win.splitter.sizes()[2]
+        check("窗口缩小后预览跟着变窄", small_w < big_w - 20,
+              f"{big_w} -> {small_w}")
+        win.resize(1240, 720)
+        pump(600)
+
         # 连续点同类型文件：宽度一点都不该再动（曾经的毛病是每点一次挪一下）
         win.preview.path = None
         win._dispatch_preview(txt)

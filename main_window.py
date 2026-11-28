@@ -3075,7 +3075,20 @@ class Explorer(QMainWindow):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._place_preview_toggle()
-        self._clamp_preview_width()
+        self._refit_preview_on_resize()
+
+    def _refit_preview_on_resize(self) -> None:
+        """窗口变宽变窄时，预览窗格宽度跟着重算。
+
+        之前只在窗口变窄时"收一下"（1/3 约束），窗口拉大时宽预览还是原样——
+        看视频时窗口放大了、画面却不跟着变大。现在统一按当前内容重算：
+        宽预览（视频/音频/文本）跟着窗口伸缩，窄预览仍受 1/3 约束，
+        手动拖过分隔条的一律不动（_fit_preview_width 里会直接返回）。
+        """
+        if not self.preview_enabled:
+            return
+        path = getattr(self.preview, "path", "") or self.cwd
+        self._fit_preview_width(path)
 
     def _build_sidebar(self):
         """左侧栏：常用目录 + 所有磁盘分区。"""
