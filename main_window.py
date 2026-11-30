@@ -770,7 +770,9 @@ class FullscreenVideo(QWidget):
         super().__init__(parent, Qt.WindowType.Window)
         self.setWindowTitle("全屏播放")
         self.setStyleSheet("background:#000000;")
-        self.setCursor(Qt.CursorShape.BlankCursor)
+        # 指针保持可见：之前设成 BlankCursor 又没做"闲置才隐藏"的逻辑，
+        # 一进全屏鼠标就消失了，用户找不着
+        self.setCursor(Qt.CursorShape.ArrowCursor)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -808,7 +810,7 @@ class FullscreenVideo(QWidget):
         self.close()
 
     def closeEvent(self, event):  # noqa: N802 (Qt API)
-        self.setCursor(Qt.CursorShape.ArrowCursor)
+        self.unsetCursor()
         self.closed.emit()
         super().closeEvent(event)
 

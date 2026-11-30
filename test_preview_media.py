@@ -22,7 +22,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import test_support  # noqa: E402,F401  测试配置隔离，必须在导入 main_window 之前
 
-from PySide6.QtCore import QEventLoop, QTimer  # noqa: E402
+from PySide6.QtCore import QEventLoop, Qt, QTimer  # noqa: E402
 from PySide6.QtGui import QFont  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
@@ -201,6 +201,9 @@ def main() -> int:
                 check("全屏时视频输出切到全屏窗口",
                       pane._player.videoOutput() is pane._fs.video)
                 fs = pane._fs
+                check("全屏时鼠标指针可见（不是空白指针）",
+                      fs.cursor().shape() != Qt.CursorShape.BlankCursor,
+                      fs.cursor().shape().name)
                 check("全屏画面铺满整个窗口",
                       fs.video.width() >= fs.width() - 2
                       and fs.video.height() >= fs.height() - 2,
