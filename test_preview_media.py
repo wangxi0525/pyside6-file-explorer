@@ -210,6 +210,10 @@ def main() -> int:
                       f"video={fs.video.size()} window={fs.size()}")
                 # 底部控制条
                 check("进全屏后控制条自动亮出", fs.bar.isVisible())
+                # 后面的"自动收起"要保证轮询不把控制条又拉出来，
+                # 所以先冻住 near_bottom（真实环境下鼠标可能就停在底边）
+                _orig_near = fs.near_bottom
+                fs.near_bottom = lambda *a, **k: False
                 check("控制条高度是一条(44px)",
                       fs.bar.height() == 44, f"h={fs.bar.height()}")
                 check("进度条不会被压成 0 宽",
@@ -220,11 +224,24 @@ def main() -> int:
                 check("画面中间不弹控制条",
                       not fs.near_bottom(QPoint(scr_geo.center().x(),
                                                 scr_geo.center().y())))
+                check("光标轮询已启动（不依赖视频表面事件）",
+                      fs._cursor_timer.isActive())
+                fs.bar.hide()
+                fs.near_bottom = lambda *a, **k: True     # 假装光标到底边
+                fs._poll_cursor()
+                pump(120)
+                check("轮询到光标在底部会弹控制条", fs.bar.isVisible())
                 check("贴近底边才弹控制条",
-                      fs.near_bottom(QPoint(scr_geo.center().x(),
-                                            scr_geo.bottom() - 20)))
+                      _orig_near(QPoint(scr_geo.center().x(),
+                                        scr_geo.bottom() - 20)))
+                check("画面中间不弹（原始判定）",
+                      not _orig_near(QPoint(scr_geo.center().x(),
+                                            scr_geo.center().y())))
+                fs._cursor_timer.stop()          # 测试期间别让轮询干扰
+                fs._show_bar()
                 pump(2800)
                 check("静止 2.5 秒后自动收起", not fs.bar.isVisible())
+                fs._cursor_timer.start()
                 fs._show_bar()
                 pump(200)
                 check("鼠标动一下弹出控制条", fs.bar.isVisible())

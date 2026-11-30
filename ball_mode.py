@@ -480,6 +480,9 @@ class BallController(QObject):
         self.ball.showRequested.connect(self.show_window)
 
         self.win.installEventFilter(self)
+        # 全屏看视频时把球藏起来，别压在画面上
+        if hasattr(window, "fullscreen_changed"):
+            window.fullscreen_changed.connect(self._on_fullscreen_changed)
         app.installEventFilter(self)      # 还要看 QMenu 的 Show（主菜单里的"退出"要改道）
         app.focusChanged.connect(self._on_focus_changed)
 
@@ -698,6 +701,16 @@ class BallController(QObject):
         menu.exec(global_pos)
 
     # ---------------------------------------------------------- 设置 / 退出
+    def _on_fullscreen_changed(self, on: bool) -> None:
+        """进出视频全屏：全屏时收起悬浮球，退出后按原来的可见状态恢复。"""
+        if on:
+            self._ball_visible_before_fs = self.ball.isVisible()
+            self.ball.hide()
+        else:
+            if getattr(self, "_ball_visible_before_fs", True):
+                self.ball.show()
+                self.ball.raise_()
+
     def _on_ball_resized(self, size: int) -> None:
         self.settings["size"] = int(size)
         self._save()

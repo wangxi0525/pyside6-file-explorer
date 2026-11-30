@@ -188,6 +188,18 @@ def main() -> int:
     save_settings(dict(DEFAULTS))
 
     ctrl.quit()
+    # ---------- 视频全屏时隐藏悬浮球 ----------
+    ctrl.show_window()
+    ctrl.ball.show()                 # 先确保球是显示的，才谈得上"恢复"
+    ctrl.ball.raise_()
+    pump(500)
+    ctrl.win.fullscreen_changed.emit(True)
+    pump(200)
+    check("进全屏时悬浮球自动隐藏", not ctrl.ball.isVisible())
+    ctrl.win.fullscreen_changed.emit(False)
+    pump(200)
+    check("退出全屏后悬浮球恢复", ctrl.ball.isVisible())
+
     # ---------- 点球时"不在最上层就先提到最上层" ----------
     ctrl.show_window()
     pump(400)

@@ -881,6 +881,12 @@ class FullscreenVideo(QWidget):
         self._hide_timer.setInterval(self.BAR_HIDE_MS)
         self._hide_timer.timeout.connect(self._hide_bar)
 
+        # 直接盯着光标位置：QVideoWidget 是原生视频表面，MouseMove 事件
+        # 不一定能稳定交到 Qt 手里，靠事件驱动会出现"移到底部没反应"
+        self._cursor_timer = QTimer(self)
+        self._cursor_timer.setInterval(150)
+        self._cursor_timer.timeout.connect(self._poll_cursor)
+
         if player is not None:
             player.playbackStateChanged.connect(lambda *_: self._sync_state())
             player.positionChanged.connect(self._on_position)
@@ -957,6 +963,11 @@ class FullscreenVideo(QWidget):
         return f"{h}:{m:02d}:{sec:02d}" if h else f"{m:02d}:{sec:02d}"
 
     # ------------------------------------------------------------ 事件
+    def _poll_cursor(self) -> None:
+        """每 150ms 看一次光标：贴到底边就把控制条亮出来。"""
+        if self.near_bottom():
+            self._show_bar()
+
     def near_bottom(self, global_pos=None) -> bool:
         """鼠标是不是已经移到底边附近（靠近才浮出控制条，扫过画面不打扰）。"""
         pos = global_pos if global_pos is not None else QCursor.pos()
@@ -985,6 +996,7 @@ class FullscreenVideo(QWidget):
         super().showEvent(event)
         # 进全屏先把控制条亮出来，省得用户不知道有哪些操作
         QTimer.singleShot(120, self._show_bar)
+        self._cursor_timer.start()
 
     def mouseMoveEvent(self, event):  # noqa: N802 (Qt API)
         if self.near_bottom(event.globalPosition().toPoint()):
@@ -1007,6 +1019,7 @@ class FullscreenVideo(QWidget):
             super().keyPressEvent(event)
 
     def closeEvent(self, event):  # noqa: N802 (Qt API)
+        self._cursor_timer.stop()
         self.bar.close()
         self.unsetCursor()
         self.closed.emit()
@@ -1014,6 +1027,7 @@ class FullscreenVideo(QWidget):
 
 
 class PreviewPane(QFrame):
+    fullscreen_changed = Signal(bool)     # 进出全屏，给悬浮球躲一躲
     """
     预览窗格：选中文件夹时在右侧显示其下级内容。
     选中文件时则显示文件的基本信息。
@@ -1643,10 +1657,12 @@ class PreviewPane(QFrame):
         self._fs.activateWindow()
         self._fs.setFocus()
         p.play()
+        self.fullscreen_changed.emit(True)
 
     def _exit_fullscreen(self) -> None:
         """退出全屏：视频输出接回预览窗格里的小画面。"""
         fs, self._fs = self._fs, None
+        self.fullscreen_changed.emit(False)
         if self._player is not None and self.video_widget is not None:
             try:
                 self._player.setVideoOutput(self.video_widget)
@@ -2566,6 +2582,7 @@ class CascadeView(QWidget):
 
 
 class Explorer(QMainWindow):
+    fullscreen_changed = Signal(bool)     # 转发预览窗格的全屏状态
     VIEW_ICON, VIEW_LIST, VIEW_DETAIL, VIEW_CASCADE = 0, 1, 2, 3
 
     # 预览窗格自适应宽度的边界
@@ -2613,6 +2630,7 @@ class Explorer(QMainWindow):
         self.worker.copy_sig.finished.connect(self._on_copy_done)
 
         self._build_ui()
+        self.preview.fullscreen_changed.connect(self.fullscreen_changed)
         self._restore_state()
         QTimer.singleShot(60, self._check_empty)
 
