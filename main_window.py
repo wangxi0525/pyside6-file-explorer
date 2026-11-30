@@ -828,14 +828,19 @@ class FullscreenBar(QWidget):
         self.btn_exit.clicked.connect(fs.close)
         row.addWidget(self.btn_exit)
 
+        # 高度必须写死：不设的话顶层窗口会按默认 640x480 铺开，
+        # 控制条就变成一大块黑框（之前就是漏在了 mouseMoveEvent 里没执行）
+        self.BAR_H = 44
+        self.setFixedHeight(self.BAR_H)
+        self.frame.setFixedHeight(self.BAR_H)
+        self.setMouseTracking(True)
+        self.frame.setMouseTracking(True)
+        self.seek.setFixedHeight(18)
+
     def mouseMoveEvent(self, event):  # noqa: N802 (Qt API)
         # 鼠标在控制条上就别收起
         self._fs._hide_timer.start()
         super().mouseMoveEvent(event)
-
-        self.setFixedHeight(44)
-        self.setMouseTracking(True)
-        self.frame.setMouseTracking(True)
 
 
 class FullscreenVideo(QWidget):
@@ -887,9 +892,9 @@ class FullscreenVideo(QWidget):
         g = self.geometry()
         w = max(320, min(g.width() - 36, 1000))
         # 抬高一点：全屏时任务栏仍在最上层，贴着底边会被它压住
+        bh = getattr(self.bar, "BAR_H", 44)
         self.bar.setGeometry(g.left() + (g.width() - w) // 2,
-                             g.top() + g.height() - self.bar.height() - 64, w,
-                             self.bar.height())
+                             g.top() + g.height() - bh - 64, w, bh)
 
     def _show_bar(self) -> None:
         self._place_bar()

@@ -210,6 +210,10 @@ def main() -> int:
                       f"video={fs.video.size()} window={fs.size()}")
                 # 底部控制条
                 check("进全屏后控制条自动亮出", fs.bar.isVisible())
+                check("控制条高度是一条(44px)",
+                      fs.bar.height() == 44, f"h={fs.bar.height()}")
+                check("进度条不会被压成 0 宽",
+                      fs.bar.seek.width() > 120, f"w={fs.bar.seek.width()}")
                 # 只有靠近屏幕底边才浮出，扫过画面中间不应该弹
                 from PySide6.QtCore import QPoint
                 scr_geo = fs.geometry()
