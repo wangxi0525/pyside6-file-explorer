@@ -181,119 +181,6 @@ def _tab_path(rect: QRectF, r: float) -> QPainterPath:
     return path
 
 
-class GenieAnim(QWidget):
-    """神灯吸附动画（macOS 最小化那种）。
-
-    把窗口截图切成一条条横片：越靠下的片横向压得越窄、向目标点收得越紧，
-    整体就像被吸成一个漏斗钻进小球里。反向播放就是"从小球里长出来"。
-    """
-
-    finished = Signal()
-
-    SLICES = 150   # 切片够密，边缘才不会出现台阶
-
-    def __init__(self, pixmap: QPixmap, start: QRect, target: QPoint,
-                 forward: bool = True, duration: int = 360, parent=None):
-        super().__init__(parent)
-        self.setWindowFlags(
-            Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.WindowStaysOnTopHint
-            | Qt.WindowType.Tool
-            | Qt.WindowType.WindowDoesNotAcceptFocus
-        )
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-
-        self._pm = pixmap
-        self._forward = forward
-        self._target = target
-        self._t = 0.0 if forward else 1.0
-        self._step = 16.0 / max(120, duration)
-
-        screen = QGuiApplication.screenAt(target) or QGuiApplication.primaryScreen()
-        geo = screen.geometry()
-        self.setGeometry(geo)
-        # 把窗口矩形换算成"动画窗口内部坐标"
-        self._start = QRect(start)
-        self._start.translate(-geo.left(), -geo.top())
-        self._tx = target.x() - geo.left()
-        self._ty = target.y() - geo.top()
-
-        self._timer = QTimer(self)
-        self._timer.setInterval(16)
-        self._timer.timeout.connect(self._tick)
-
-    def start(self) -> None:
-        self.show()
-        self.raise_()
-        self._timer.start()
-
-    def _tick(self) -> None:
-        self._t += self._step if self._forward else -self._step
-        done = self._t >= 1.0 if self._forward else self._t <= 0.0
-        if done:
-            self._t = 1.0 if self._forward else 0.0
-            self._timer.stop()
-            self.update()
-            QTimer.singleShot(1, self._finish)
-            return
-        self.update()
-
-    def _finish(self) -> None:
-        self.finished.emit()
-        self.close()
-        self.deleteLater()
-
-    @staticmethod
-    def _ease(t: float) -> float:
-        # 先快后慢，像被"吸"进去
-        return 1 - (1 - t) ** 2.2
-
-    def paintEvent(self, event):  # noqa: N802 (Qt API)
-        if self._pm.isNull():
-            return
-        p = QPainter(self)
-        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
-
-        # 进度：收起是从 0 走到 1，展开反过来
-        raw = self._t if self._forward else 1.0 - self._t
-        t = self._ease(raw)
-        if not self._forward:
-            t = 1.0 - t                      # 展开：从"吸进去"的状态还原
-
-        r = self._start
-        w = max(1.0, float(r.width()))
-        h = max(1.0, float(r.height()))
-        pw, ph = float(self._pm.width()), float(self._pm.height())
-        cx0 = r.center().x()
-        p.setOpacity(max(0.0, 1.0 - 0.9 * t) if not self._forward else 1.0)
-
-        n = self.SLICES
-        for i in range(n):
-            f0 = i / n
-            f1 = (i + 1) / n
-            # 纵向：底边一路收到目标点，顶边只慢慢跟一点，
-            # 否则整块会瞬间被压成一条线（第一版就是这样，完全看不出漏斗）
-            y0 = r.top() + h * f0
-            y1 = r.top() + h * f1
-            k_top = t * 0.35
-            y_top = y0 + (self._ty - y0) * k_top
-            y_bot = y1 + (self._ty - y1) * t
-            # 横向：越靠下越窄、越向目标中心靠
-            wt = w * (1.0 - t * (0.15 + 0.85 * f0))
-            wb = w * (1.0 - t * (0.15 + 0.85 * f1))
-            ct = cx0 + (self._tx - cx0) * t * (0.20 + 0.80 * f0)
-            cb = cx0 + (self._tx - cx0) * t * (0.20 + 0.80 * f1)
-            left = min(ct - wt / 2, cb - wb / 2)
-            right = max(ct + wt / 2, cb + wb / 2)
-            dst = QRectF(left, min(y_top, y_bot),
-                         max(1.0, right - left), max(1.0, abs(y_bot - y_top)))
-            src = QRectF(0, ph * f0, pw, max(1.0, ph * (f1 - f0)))
-            p.drawPixmap(dst, self._pm, src)
-        p.end()
-
-
 def _folder_paths(rect: QRectF):
     """返回 (后板路径, 前兜路径)：扁平文件夹，前兜上沿斜切。"""
     x, y, w, h = rect.left(), rect.top(), rect.width(), rect.height()
@@ -587,8 +474,6 @@ class BallController(QObject):
         app.setQuitOnLastWindowClosed(False)
 
         self.ball = BallWidget(icon, int(self.settings.get("size") or DEFAULT_SIZE))
-        self._genie: "GenieAnim | None" = None       # 正在播的神灯动画
-        self._last_pm: QPixmap | None = None         # 上次收起时的截图（反向动画用）
         self.ball.clicked.connect(self.toggle_window)
         self.ball.rightClicked.connect(self.show_ball_menu)
         self.ball.sizeChanged.connect(self._on_ball_resized)
@@ -654,25 +539,6 @@ class BallController(QObject):
         else:
             self.hide_window()
 
-    def _play_genie(self, pixmap: QPixmap, forward: bool) -> None:
-        """播放神灯动画：forward=True 收进球里，False 从球里长出来。"""
-        if pixmap is None or pixmap.isNull():
-            return
-        if self._genie is not None:
-            try:
-                self._genie.close()
-            except RuntimeError:
-                pass
-            self._genie = None
-        anim = GenieAnim(pixmap, self.win.geometry(),
-                         self.ball.geometry().center(), forward=forward)
-        anim.finished.connect(self._on_genie_done)
-        self._genie = anim
-        anim.start()
-
-    def _on_genie_done(self) -> None:
-        self._genie = None
-
     def show_window(self) -> None:
         if self.win.isMinimized():
             self.win.showNormal()
@@ -683,19 +549,9 @@ class BallController(QObject):
         self.win.activateWindow()
         _force_foreground(self.win)
         self.ball.set_active(True)
-        # 反向神灯：窗口已经显示，把"从球里长出来"的那几帧叠在最上面
-        self._play_genie(self._last_pm, forward=False)
 
     def hide_window(self) -> None:
         self._remember_window_size()
-        # 收起来之前抓一张截图，用它播"被吸进球里"的动画
-        try:
-            pm = self.win.grab()
-        except RuntimeError:
-            pm = None
-        if pm is not None and not pm.isNull():
-            self._last_pm = pm
-        self._play_genie(pm, forward=True)
         self.win.hide()
         self.ball.set_active(False)
         self._save()
