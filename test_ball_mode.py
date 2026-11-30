@@ -188,6 +188,21 @@ def main() -> int:
     save_settings(dict(DEFAULTS))
 
     ctrl.quit()
+    # ---------- 神灯吸附动画 ----------
+    ctrl.show_window()
+    pump(600)
+    ctrl.hide_window()
+    pump(60)
+    check("收起时播放神灯动画", ctrl._genie is not None and ctrl._genie.isVisible())
+    check("收起时窗口已隐藏", not ctrl.win.isVisible())
+    pump(900)
+    check("动画结束后自动清理", ctrl._genie is None)
+
+    ctrl.show_window()          # 展开时应反向播一次
+    pump(80)
+    check("展开时也播放动画", ctrl._genie is not None)
+    pump(700)
+
     # ---------- 点球时"不在最上层就先提到最上层" ----------
     ctrl.show_window()
     pump(400)
