@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
     QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox,
     QProgressBar, QPushButton, QSplitter, QStackedWidget, QStatusBar,
     QScrollArea,
-    QPlainTextEdit, QSlider,
+    QPlainTextEdit, QSlider, QStyle,
     QSizePolicy,
     QTableWidget, QTableWidgetItem, QToolBar, QToolButton, QToolTip,
     QVBoxLayout, QWidget, QAbstractItemView as AIV)
@@ -759,20 +759,25 @@ class EntryRow(QWidget):
 
 
 class FullscreenVideo(QWidget):
-    """全屏播放窗口：把播放器的视频输出临时接到这里。
+    """全屏播放窗口：视频铺满，鼠标移到下方时浮出控制条。
 
-    只做三件事：铺满屏幕、Esc / 双击 / 点叉退出、退出时通知外面把视频输出接回去。
+    控制条上有播放/暂停、进度条、时间、退出全屏；
+    鼠标静止 2.5 秒后自动收起，动一下就再出来。
     """
 
     closed = Signal()
 
-    def __init__(self, parent=None):
+    BAR_HIDE_MS = 2500
+
+    def __init__(self, player=None, parent=None):
         super().__init__(parent, Qt.WindowType.Window)
         self.setWindowTitle("全屏播放")
         self.setStyleSheet("background:#000000;")
         # 指针保持可见：之前设成 BlankCursor 又没做"闲置才隐藏"的逻辑，
         # 一进全屏鼠标就消失了，用户找不着
         self.setCursor(Qt.CursorShape.ArrowCursor)
+        self._player = player
+        self._seeking = False
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -784,30 +789,176 @@ class FullscreenVideo(QWidget):
         self.video.setSizePolicy(QSizePolicy.Policy.Expanding,
                                  QSizePolicy.Policy.Expanding)
         self.video.setMinimumSize(1, 1)
+        self.video.setMouseTracking(True)
+        self.video.installEventFilter(self)
         lay.addWidget(self.video, 1)
 
-        # 退出提示：几秒后自动淡出，不挡画面
-        self.hint = QLabel("Esc 退出全屏", self)
-        self.hint.setStyleSheet(
-            "color:rgba(255,255,255,190);background:rgba(0,0,0,120);"
-            "border-radius:10px;padding:4px 10px;font-size:12px;")
-        self.hint.adjustSize()
-        QTimer.singleShot(2600, lambda: self.hint.isVisible() and self.hint.hide())
+        self._build_bar()
+        self.bar.setVisible(False)
+
+        self._hide_timer = QTimer(self)
+        self._hide_timer.setSingleShot(True)
+        self._hide_timer.setInterval(self.BAR_HIDE_MS)
+        self._hide_timer.timeout.connect(self._hide_bar)
+
+        if player is not None:
+            player.playbackStateChanged.connect(lambda *_: self._sync_state())
+            player.positionChanged.connect(self._on_position)
+            player.durationChanged.connect(lambda *_: self._on_position(0))
+        self._sync_state()
+
+    # ------------------------------------------------------------ 控制条
+    def _build_bar(self) -> None:
+        self.bar = QFrame(self)
+        self.bar.setObjectName("fsBar")
+        self.bar.setStyleSheet(
+            "QFrame#fsBar{background:rgba(18,22,28,215);border-radius:12px;}"
+            "QToolButton{border:none;background:transparent;color:#FFFFFF;"
+            "font-size:15px;padding:2px 6px;border-radius:8px;}"
+            "QToolButton:hover{background:rgba(255,255,255,38);}"
+            "QLabel{color:rgba(255,255,255,225);font-size:12px;}")
+        row = QHBoxLayout(self.bar)
+        row.setContentsMargins(12, 6, 10, 6)
+        row.setSpacing(8)
+
+        self.btn_play = QToolButton(self.bar)
+        # 用系统标准图标：⏸ / ▶ 这类字符在雅黑里缺失，会渲染成方块
+        self.btn_play.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_MediaPause))
+        self.btn_play.setIconSize(QSize(16, 16))
+        self.btn_play.setFixedSize(28, 28)
+        self.btn_play.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_play.clicked.connect(self.toggle_play)
+        row.addWidget(self.btn_play)
+
+        self.time = QLabel("00:00 / 00:00", self.bar)
+        row.addWidget(self.time)
+
+        self.seek = QSlider(Qt.Orientation.Horizontal, self.bar)
+        self.seek.setRange(0, 0)
+        self.seek.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.seek.setStyleSheet(
+            "QSlider::groove:horizontal{height:4px;background:rgba(255,255,255,60);"
+            "border-radius:2px;}"
+            "QSlider::sub-page:horizontal{background:#4FC3F7;border-radius:2px;}"
+            "QSlider::handle:horizontal{width:12px;height:12px;margin:-4px 0;"
+            "border-radius:6px;background:#FFFFFF;}")
+        self.seek.sliderPressed.connect(lambda: setattr(self, "_seeking", True))
+        self.seek.sliderReleased.connect(self._on_seek_released)
+        self.seek.sliderMoved.connect(self._on_seek_moved)
+        row.addWidget(self.seek, 1)
+
+        self.btn_exit = QToolButton(self.bar)
+        self.btn_exit.setIcon(self.style().standardIcon(
+            QStyle.StandardPixmap.SP_TitleBarCloseButton))
+        self.btn_exit.setIconSize(QSize(14, 14))
+        self.btn_exit.setToolTip("退出全屏 (Esc)")
+        self.btn_exit.setFixedSize(28, 28)
+        self.btn_exit.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_exit.clicked.connect(self.close)
+        row.addWidget(self.btn_exit)
+
+        self.bar.setFixedHeight(44)
+
+    def _place_bar(self) -> None:
+        margin = 18
+        w = max(320, min(self.width() - margin * 2, 1000))
+        self.bar.setGeometry((self.width() - w) // 2,
+                             self.height() - self.bar.height() - 22, w, self.bar.height())
+        self.bar.raise_()
+
+    def _show_bar(self) -> None:
+        self._place_bar()
+        self.bar.setVisible(True)
+        self.bar.raise_()
+        self._hide_timer.start()
+
+    def _hide_bar(self) -> None:
+        if self._seeking:
+            self._hide_timer.start()      # 正在拖进度条，别收
+            return
+        self.bar.setVisible(False)
+
+    # ------------------------------------------------------------ 播放控制
+    def toggle_play(self) -> None:
+        p = self._player
+        if p is None:
+            return
+        if p.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            p.pause()
+        else:
+            p.play()
+        self._sync_state()
+        self._show_bar()
+
+    def _sync_state(self) -> None:
+        p = self._player
+        playing = (p is not None
+                   and p.playbackState() == QMediaPlayer.PlaybackState.PlayingState)
+        ic = self.style().standardIcon(
+            QStyle.StandardPixmap.SP_MediaPause if playing
+            else QStyle.StandardPixmap.SP_MediaPlay)
+        self.btn_play.setIcon(ic)
+
+    def _on_position(self, pos: int) -> None:
+        p = self._player
+        if p is None:
+            return
+        dur = p.duration()
+        if not self._seeking:
+            self.seek.setRange(0, max(0, dur))
+            self.seek.setValue(max(0, p.position()))
+        self.time.setText(f"{self._fmt(p.position())} / {self._fmt(dur)}")
+
+    def _on_seek_moved(self, val: int) -> None:
+        self.time.setText(f"{self._fmt(val)} / {self._fmt(self._player.duration() if self._player else 0)}")
+
+    def _on_seek_released(self) -> None:
+        self._seeking = False
+        if self._player is not None:
+            self._player.setPosition(self.seek.value())
+        self._hide_timer.start()
+
+    @staticmethod
+    def _fmt(ms: int) -> str:
+        ms = max(0, int(ms or 0))
+        sec, ms = divmod(ms, 1000)
+        m, sec = divmod(sec, 60)
+        h, m = divmod(m, 60)
+        return f"{h}:{m:02d}:{sec:02d}" if h else f"{m:02d}:{sec:02d}"
+
+    # ------------------------------------------------------------ 事件
+    def eventFilter(self, obj, event):  # noqa: N802 (Qt API)
+        if obj is self.video:
+            if event.type() == QEvent.Type.MouseMove:
+                self._show_bar()
+            elif event.type() == QEvent.Type.MouseButtonDblClick:
+                self.close()
+                return True
+        return super().eventFilter(obj, event)
 
     def resizeEvent(self, event):  # noqa: N802 (Qt API)
         super().resizeEvent(event)
-        self.hint.adjustSize()
-        self.hint.move(max(12, (self.width() - self.hint.width()) // 2),
-                       self.height() - self.hint.height() - 28)
+        if self.bar.isVisible():
+            self._place_bar()
+
+    def mouseMoveEvent(self, event):  # noqa: N802 (Qt API)
+        self._show_bar()
+        super().mouseMoveEvent(event)
 
     def keyPressEvent(self, event):  # noqa: N802 (Qt API)
-        if event.key() in (Qt.Key.Key_Escape, Qt.Key.Key_F11):
+        key = event.key()
+        if key in (Qt.Key.Key_Escape, Qt.Key.Key_F11):
             self.close()
+        elif key == Qt.Key.Key_Space:
+            self.toggle_play()
+        elif key == Qt.Key.Key_Left and self._player is not None:
+            self._player.setPosition(max(0, self._player.position() - 5000))
+            self._show_bar()
+        elif key == Qt.Key.Key_Right and self._player is not None:
+            self._player.setPosition(self._player.position() + 5000)
+            self._show_bar()
         else:
             super().keyPressEvent(event)
-
-    def mouseDoubleClickEvent(self, event):  # noqa: N802 (Qt API)
-        self.close()
 
     def closeEvent(self, event):  # noqa: N802 (Qt API)
         self.unsetCursor()
@@ -1435,7 +1586,7 @@ class PreviewPane(QFrame):
         if self._fs is not None:
             self._fs.raise_()
             return
-        self._fs = FullscreenVideo()
+        self._fs = FullscreenVideo(p)
         p.setVideoOutput(self._fs.video)
         self._fs.closed.connect(self._exit_fullscreen)
         screen = QGuiApplication.screenAt(self.mapToGlobal(self.rect().center()))

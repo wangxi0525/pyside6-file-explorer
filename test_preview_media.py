@@ -208,6 +208,32 @@ def main() -> int:
                       fs.video.width() >= fs.width() - 2
                       and fs.video.height() >= fs.height() - 2,
                       f"video={fs.video.size()} window={fs.size()}")
+                # 底部控制条
+                check("全屏控制条初始是收起的", not fs.bar.isVisible())
+                fs._show_bar()
+                pump(200)
+                check("鼠标动一下弹出控制条", fs.bar.isVisible())
+                check("控制条进度条范围=视频时长",
+                      fs.seek.maximum() > 0, f"max={fs.seek.maximum()}")
+
+                fs.toggle_play()
+                pump(300)
+                check("控制条能暂停",
+                      pane._player.playbackState().name == "PausedState",
+                      pane._player.playbackState().name)
+                fs.toggle_play()
+                pump(300)
+                check("控制条能继续播放",
+                      pane._player.playbackState().name == "PlayingState",
+                      pane._player.playbackState().name)
+
+                fs.seek.setValue(1200)
+                fs._on_seek_released()
+                pump(400)
+                check("拖进度条能跳转", abs(pane._player.position() - 1200) < 1000,
+                      f"pos={pane._player.position()}")
+                check("控制条上有退出按钮", fs.btn_exit.isVisible())
+
                 pane._fs.close()
                 pump(600)
                 check("退出全屏后视频输出接回预览",
