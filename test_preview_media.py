@@ -209,12 +209,28 @@ def main() -> int:
                       and fs.video.height() >= fs.height() - 2,
                       f"video={fs.video.size()} window={fs.size()}")
                 # 底部控制条
-                check("全屏控制条初始是收起的", not fs.bar.isVisible())
+                check("进全屏后控制条自动亮出", fs.bar.isVisible())
+                # 只有靠近屏幕底边才浮出，扫过画面中间不应该弹
+                from PySide6.QtCore import QPoint
+                scr_geo = fs.geometry()
+                check("画面中间不弹控制条",
+                      not fs.near_bottom(QPoint(scr_geo.center().x(),
+                                                scr_geo.center().y())))
+                check("贴近底边才弹控制条",
+                      fs.near_bottom(QPoint(scr_geo.center().x(),
+                                            scr_geo.bottom() - 20)))
+                pump(2800)
+                check("静止 2.5 秒后自动收起", not fs.bar.isVisible())
                 fs._show_bar()
                 pump(200)
                 check("鼠标动一下弹出控制条", fs.bar.isVisible())
                 check("控制条进度条范围=视频时长",
-                      fs.seek.maximum() > 0, f"max={fs.seek.maximum()}")
+                      fs.bar.seek.maximum() > 0, f"max={fs.bar.seek.maximum()}")
+
+                # 上面等了 2.8 秒，4 秒的样本可能已经放完，先回到开头再测暂停
+                pane._player.setPosition(0)
+                pane._player.play()
+                pump(300)
 
                 fs.toggle_play()
                 pump(300)
@@ -227,12 +243,12 @@ def main() -> int:
                       pane._player.playbackState().name == "PlayingState",
                       pane._player.playbackState().name)
 
-                fs.seek.setValue(1200)
+                fs.bar.seek.setValue(1200)
                 fs._on_seek_released()
                 pump(400)
                 check("拖进度条能跳转", abs(pane._player.position() - 1200) < 1000,
                       f"pos={pane._player.position()}")
-                check("控制条上有退出按钮", fs.btn_exit.isVisible())
+                check("控制条上有退出按钮", fs.bar.btn_exit.isVisible())
 
                 pane._fs.close()
                 pump(600)
