@@ -137,7 +137,12 @@ def main() -> int:
 
         # ---------- 音频 ----------
         win._dispatch_preview(wav_path)
-        pump(400)
+        pump(300)
+        # 选中即播放：趁着 1.2 秒的样本还没放完先看状态
+        check("音频选中即播放",
+              MEDIA_OK and pane._player is not None
+              and pane._player.playbackState().name == "PlayingState",
+              pane._player.playbackState().name if pane._player else "-")
         check("音频面板可见", pane.media_panel.isVisible())
         check("音频显示唱片图、不显示画面区",
               pane.audio_art.isVisible() and not pane.stage.isVisible())
@@ -148,10 +153,10 @@ def main() -> int:
             check("时长显示在界面上", "00:0" in pane.time_label.text(),
                   pane.time_label.text())
 
-            pane._toggle_play()
-            pump(400)
-            check("能进入播放状态",
-                  pane._player.playbackState().name == "PlayingState",
+            pane._toggle_play()          # 点一下暂停
+            pump(300)
+            check("音频播放/暂停按钮可用",
+                  pane._player.playbackState().name == "PausedState",
                   pane._player.playbackState().name)
             pane._toggle_play()
             pump(200)
@@ -168,26 +173,43 @@ def main() -> int:
                 ok = wait_until(lambda: pane._player.duration() > 0)
                 check("视频读出时长", ok, f"duration={pane._player.duration()}")
 
-                # 首帧封面：静音预热后停在暂停态，画面区显示的是真画面
-                pump(1200)
-                check("视频预览自动停在首帧",
+                # 选中即播放：不再预热停首帧
+                pump(900)
+                check("选中视频直接开始播放",
+                      pane._player.playbackState().name == "PlayingState",
+                      pane._player.playbackState().name)
+                check("画面区已是真画面（不是深色占位）",
+                      pane.stage.currentWidget() is pane.video_widget,
+                      str(pane.stage.currentWidget()))
+                check("从头开始放", pane._player.position() < 1500,
+                      f"pos={pane._player.position()}")
+
+                pane._toggle_play()          # 再点一下暂停
+                pump(300)
+                check("播放/暂停按钮仍可用",
                       pane._player.playbackState().name == "PausedState",
                       pane._player.playbackState().name)
-                check("封面显示真画面（不是深色占位）",
-                      pane.stage.currentWidget() is pane.video_widget,
-                      str(pane.stage.currentWidget()))
-                check("预热后标记播放要回到开头", pane._resume_from_zero)
-
-                pane._toggle_play()
-                pump(400)
-                check("点播放从开头放",
-                      pane._player.position() < 900 and not pane._resume_from_zero,
-                      f"pos={pane._player.position()}")
-                check("播放后切到真画面",
-                      pane.stage.currentWidget() is pane.video_widget,
-                      str(pane.stage.currentWidget()))
                 pane._toggle_play()
                 pump(200)
+
+                # 全屏播放
+                check("视频模式有全屏按钮", pane.btn_full.isVisible())
+                pane.enter_fullscreen()
+                pump(700)
+                check("全屏窗口已打开", pane._fs is not None and pane._fs.isVisible(),
+                      str(pane._fs))
+                check("全屏时视频输出切到全屏窗口",
+                      pane._player.videoOutput() is pane._fs.video)
+                fs = pane._fs
+                check("全屏画面铺满整个窗口",
+                      fs.video.width() >= fs.width() - 2
+                      and fs.video.height() >= fs.height() - 2,
+                      f"video={fs.video.size()} window={fs.size()}")
+                pane._fs.close()
+                pump(600)
+                check("退出全屏后视频输出接回预览",
+                      pane._fs is None
+                      and pane._player.videoOutput() is pane.video_widget)
         else:
             print("[SKIP] 系统里没有可用的 mp4 样本，跳过视频解码断言")
 
@@ -202,8 +224,10 @@ def main() -> int:
             check("切到文本后播放已停止",
                   pane._player.playbackState().name != "PlayingState",
                   pane._player.playbackState().name)
-            check("文本面板接管显示", pane.text_panel.isVisible()
-                  and not pane.media_panel.isVisible())
+            check("文本面板接管显示",
+                  pane.text_panel.isVisible() and not pane.media_panel.isVisible(),
+                  f"text={pane.text_panel.isVisible()} media={pane.media_panel.isVisible()} "
+                  f"win={win.isVisible()}")
 
         # ---------- 自动播放下一个 ----------
         live = os.path.join(tmp, "连播")

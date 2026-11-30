@@ -758,6 +758,61 @@ class EntryRow(QWidget):
         self.set_selected(on)
 
 
+class FullscreenVideo(QWidget):
+    """全屏播放窗口：把播放器的视频输出临时接到这里。
+
+    只做三件事：铺满屏幕、Esc / 双击 / 点叉退出、退出时通知外面把视频输出接回去。
+    """
+
+    closed = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent, Qt.WindowType.Window)
+        self.setWindowTitle("全屏播放")
+        self.setStyleSheet("background:#000000;")
+        self.setCursor(Qt.CursorShape.BlankCursor)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        self.video = QVideoWidget(self)
+        self.video.setStyleSheet("background:#000000;")
+        # 不显式设成 Expanding 的话，QVBoxLayout 只按 sizeHint 给它一块，
+        # 结果全屏窗口两侧留出黑边，画面并没有真铺满
+        self.video.setSizePolicy(QSizePolicy.Policy.Expanding,
+                                 QSizePolicy.Policy.Expanding)
+        self.video.setMinimumSize(1, 1)
+        lay.addWidget(self.video, 1)
+
+        # 退出提示：几秒后自动淡出，不挡画面
+        self.hint = QLabel("Esc 退出全屏", self)
+        self.hint.setStyleSheet(
+            "color:rgba(255,255,255,190);background:rgba(0,0,0,120);"
+            "border-radius:10px;padding:4px 10px;font-size:12px;")
+        self.hint.adjustSize()
+        QTimer.singleShot(2600, lambda: self.hint.isVisible() and self.hint.hide())
+
+    def resizeEvent(self, event):  # noqa: N802 (Qt API)
+        super().resizeEvent(event)
+        self.hint.adjustSize()
+        self.hint.move(max(12, (self.width() - self.hint.width()) // 2),
+                       self.height() - self.hint.height() - 28)
+
+    def keyPressEvent(self, event):  # noqa: N802 (Qt API)
+        if event.key() in (Qt.Key.Key_Escape, Qt.Key.Key_F11):
+            self.close()
+        else:
+            super().keyPressEvent(event)
+
+    def mouseDoubleClickEvent(self, event):  # noqa: N802 (Qt API)
+        self.close()
+
+    def closeEvent(self, event):  # noqa: N802 (Qt API)
+        self.setCursor(Qt.CursorShape.ArrowCursor)
+        self.closed.emit()
+        super().closeEvent(event)
+
+
 class PreviewPane(QFrame):
     """
     预览窗格：选中文件夹时在右侧显示其下级内容。
@@ -896,6 +951,14 @@ class PreviewPane(QFrame):
         self.btn_play.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_play.clicked.connect(self._toggle_play)
         bar.addWidget(self.btn_play)
+        self.btn_full = QToolButton()
+        self.btn_full.setText("\u26f6")          # ⛶
+        self.btn_full.setFixedSize(26, 26)
+        self.btn_full.setToolTip("全屏播放 (Esc 退出)")
+        self.btn_full.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_full.clicked.connect(self.enter_fullscreen)
+        self.btn_full.setVisible(False)          # 只有视频才显示
+        bar.addWidget(self.btn_full)
         self.seek = QSlider(Qt.Orientation.Horizontal)
         self.seek.setRange(0, 0)
         self.seek.sliderPressed.connect(self._on_seek_press)
@@ -932,6 +995,7 @@ class PreviewPane(QFrame):
         self._media_size = ""
         self._media_mode = "video"
         self._warming = False       # 正在静音预热第一帧
+        self._fs: "FullscreenVideo | None" = None   # 全屏窗口
         self._resume_from_zero = False   # 封面不是第 0 帧，播放前要回跳
         self.auto_next = True
 
@@ -977,6 +1041,10 @@ class PreviewPane(QFrame):
             f"color:{c['dim']};background:transparent;font-size:11px;")
         self.audio_art.setStyleSheet("background:transparent;")
         self.btn_play.setStyleSheet(
+            f"QToolButton{{border:none;background:{c['hover']};border-radius:13px;"
+            f"color:{c['fg']};font-size:12px;}}"
+            f"QToolButton:hover{{background:{c['accent_bg']};color:{c['sel_fg']};}}")
+        self.btn_full.setStyleSheet(
             f"QToolButton{{border:none;background:{c['hover']};border-radius:13px;"
             f"color:{c['fg']};font-size:12px;}}"
             f"QToolButton:hover{{background:{c['accent_bg']};color:{c['sel_fg']};}}")
@@ -1313,8 +1381,8 @@ class PreviewPane(QFrame):
         self._media_mode = mode
         self.title.setText("预览 · 视频" if mode == "video" else "预览 · 音频")
         self.media_panel.setVisible(True)
-        self.media_hint.setText("点击 ▶ 播放" if mode == "video" else "点击 ▶ 试听")
-        self.media_hint.setVisible(True)
+        self.media_hint.setText("")
+        self.media_hint.setVisible(False)      # 选中就开始放，不用再提示"点播放"
         self.btn_external.setVisible(False)
 
         self.media_name.setText(os.path.basename(path))
@@ -1327,6 +1395,9 @@ class PreviewPane(QFrame):
         self.stage.setVisible(mode == "video")
         self.audio_art.setVisible(mode == "audio")
         self._media_tail.setVisible(mode == "audio")
+        self.btn_full.setVisible(mode == "video" and MEDIA_OK)
+        if mode != "video" and self._fs is not None:
+            self._fs.close()
         if mode == "audio":
             self.audio_art.setPixmap(icon_for(path, False, 96).pixmap(96, 96))
 
@@ -1343,42 +1414,46 @@ class PreviewPane(QFrame):
         self.seek.setRange(0, 0)
         self.seek.setValue(0)
         self.btn_play.setText("\u25b6")
-        if mode == "video":
-            self._warm_up_first_frame(player)
 
-    def _warm_up_first_frame(self, player) -> None:
-        """视频预览先出一帧当封面：静音播一小会儿再暂停回 0。
-
-        直接 setSource 之后画面区是黑的，看不出这文件长什么样；
-        播 300ms 让解码器渲染出画面，再暂停并把播放头拉回开头，
-        用户看到的就是"停住的第一帧"，点 ▶ 才真正开始放。
-        """
-        self._warming = True
-        if self._audio is not None:
-            self._audio.setMuted(True)
-        if self.video_widget is not None:
-            self.stage.setCurrentWidget(self.video_widget)
-        player.play()
-        # 播一小会儿再停：暂停会把当时那一帧留在画面上，
-        # 但"暂停状态下 seek"会把画面清空（实测纯白），所以这里不 seek。
-        QTimer.singleShot(900, self._finish_warm_up)
-
-    def _finish_warm_up(self) -> None:
-        if not self._warming:
-            return
+        # 单击视频/音频就直接播放（以前是先静音预热出一帧当封面、停在暂停态，
+        # 还得再点一下 ▶；现在选中即播，播放/暂停按钮照旧可用）
+        self._resume_from_zero = False
         self._warming = False
-        p = self._player
-        if p is not None:
-            try:
-                p.pause()
-                # 暂停态 seek 回 0 会把画面清空（实测纯白），所以不在这里回跳；
-                # 记一笔，等用户真正点播放时再拉回开头，开头那段不会丢
-                self._resume_from_zero = p.position() > 200
-            except RuntimeError:
-                pass
+        if self.video_widget is not None and mode == "video":
+            self.stage.setCurrentWidget(self.video_widget)
         if self._audio is not None:
             self._audio.setMuted(False)
-        self.btn_play.setText("\u25b6")
+        player.play()
+
+    def enter_fullscreen(self) -> None:
+        """把视频切到全屏窗口里播；Esc / 双击 / 关窗都能退出。"""
+        p = self._player
+        if p is None or self._media_mode != "video":
+            return
+        if self._fs is not None:
+            self._fs.raise_()
+            return
+        self._fs = FullscreenVideo()
+        p.setVideoOutput(self._fs.video)
+        self._fs.closed.connect(self._exit_fullscreen)
+        screen = QGuiApplication.screenAt(self.mapToGlobal(self.rect().center()))
+        (screen or QGuiApplication.primaryScreen())
+        self._fs.showFullScreen()
+        self._fs.raise_()
+        self._fs.activateWindow()
+        self._fs.setFocus()
+        p.play()
+
+    def _exit_fullscreen(self) -> None:
+        """退出全屏：视频输出接回预览窗格里的小画面。"""
+        fs, self._fs = self._fs, None
+        if self._player is not None and self.video_widget is not None:
+            try:
+                self._player.setVideoOutput(self.video_widget)
+            except RuntimeError:
+                pass
+        if fs is not None:
+            fs.deleteLater()
 
     def _toggle_play(self):
         p = self._player
