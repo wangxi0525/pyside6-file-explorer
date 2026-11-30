@@ -27,6 +27,7 @@ from PySide6.QtGui import (
     QIcon,
     QLinearGradient,
     QPainter,
+    QPainterPath,
     QPen,
     QPixmap,
 )
@@ -163,6 +164,40 @@ def _force_foreground(widget: QWidget) -> None:
 # --------------------------------------------------------------------- 悬浮球控件
 
 
+def _tab_path(rect: QRectF, r: float) -> QPainterPath:
+    """文件夹标签：上圆角、下直角，长在主体上。"""
+    path = QPainterPath()
+    path.moveTo(rect.left(), rect.bottom())
+    path.lineTo(rect.left(), rect.top() + r)
+    path.quadTo(rect.left(), rect.top(), rect.left() + r, rect.top())
+    path.lineTo(rect.right() - r, rect.top())
+    path.quadTo(rect.right(), rect.top(), rect.right(), rect.top() + r)
+    path.lineTo(rect.right(), rect.bottom())
+    path.closeSubpath()
+    return path
+
+
+def _folder_paths(rect: QRectF):
+    """返回 (后板路径, 前兜路径)：扁平文件夹，前兜上沿斜切。"""
+    x, y, w, h = rect.left(), rect.top(), rect.width(), rect.height()
+    r = w * 0.10
+
+    back = QPainterPath()
+    back.addRoundedRect(QRectF(x, y + h * 0.12, w, h * 0.88), r, r)
+    back = back.united(_tab_path(QRectF(x, y, w * 0.46, h * 0.30), r * 0.8))
+
+    front = QPainterPath()
+    front.moveTo(x + r * 0.35, y + h * 0.44)
+    front.quadTo(x, y + h * 0.44, x, y + h * 0.52)
+    front.lineTo(x, y + h - r)
+    front.quadTo(x, y + h, x + r, y + h)
+    front.lineTo(x + w - r, y + h)
+    front.quadTo(x + w, y + h, x + w, y + h - r)
+    front.lineTo(x + w, y + h * 0.58)
+    front.closeSubpath()
+    return back, front
+
+
 class BallWidget(QWidget):
     """圆形悬浮球：拖动移动、单击弹出、滚轮缩放、右键菜单。"""
 
@@ -268,35 +303,57 @@ class BallWidget(QWidget):
         puck = QRectF(cx - radius, cy - radius - max(2.0, self._size * 0.06),
                       radius * 2, radius * 2)
 
-        # 球体：白瓷质感（悬停时整体提亮）
-        lift = int(26 * self._hover)
-        grad = QLinearGradient(puck.topLeft(), puck.bottomLeft())
-        grad.setColorAt(0.0, QColor(255, 255, 255))
-        grad.setColorAt(1.0, QColor(232, 238, 246).lighter(100 + lift))
+        # 圆底 + 扁平黄色文件夹（悬停放大、按下缩小）
+        scale = 1.0 + 0.05 * self._hover
         if self._pressed:
-            grad.setColorAt(0.0, QColor(240, 244, 250))
-            grad.setColorAt(1.0, QColor(218, 226, 238))
-        p.setBrush(QColor("#FFFFFF"))          # 实色兜底
-        p.drawEllipse(puck)
+            scale *= 0.96
+        r = radius * scale
+        pcx = puck.center().x()
+        pcy = puck.center().y()
+        disc = QRectF(pcx - r, pcy - r, r * 2, r * 2)
+
+        grad = QLinearGradient(disc.topLeft(), disc.bottomLeft())
+        grad.setColorAt(0.0, QColor(43, 60, 86))
+        grad.setColorAt(1.0, QColor(29, 41, 60))
+        if self._pressed:
+            grad.setColorAt(0.0, QColor(36, 51, 74))
+            grad.setColorAt(1.0, QColor(24, 34, 51))
+        p.setBrush(QColor(41, 57, 82))          # 实色兜底
+        p.drawEllipse(disc)
         p.setBrush(QBrush(grad))
-        p.drawEllipse(puck)
+        p.drawEllipse(disc)
 
-        # 描边
+        # 一圈极淡的亮边：深色背景上也能看出"这是个圆"
         p.setBrush(Qt.NoBrush)
-        p.setPen(QPen(QColor(0, 0, 0, 26), 1))
-        p.drawEllipse(puck.adjusted(0.5, 0.5, -0.5, -0.5))
-
-        # 主窗口已弹出时，加一圈强调环
-        if self._active:
-            p.setPen(QPen(QColor(100, 181, 246, 210), max(1.6, self._size * 0.022)))
-            p.drawEllipse(puck.adjusted(1.5, 1.5, -1.5, -1.5))
+        p.setPen(QPen(QColor(255, 255, 255, 40), max(1.0, r * 0.035)))
+        p.drawEllipse(disc.adjusted(0.5, 0.5, -0.5, -0.5))
         p.setPen(Qt.NoPen)
 
-        # 应用图标
-        if not self._icon_pm.isNull():
-            side = self._size * 0.56
-            target = QRectF(puck.center().x() - side / 2, puck.center().y() - side / 2, side, side)
-            p.drawPixmap(target, self._icon_pm, QRectF(self._icon_pm.rect()))
+        # 文件夹：后板深黄 + 前兜浅黄，前兜上沿是斜的
+        fw = r * 1.32
+        fh = fw * 0.78
+        fx = pcx - fw / 2
+        fy = pcy - fh / 2 + r * 0.02
+        back, front = _folder_paths(QRectF(fx, fy, fw, fh))
+
+        lift = int(10 * self._hover)
+        back_c = QColor(232, 172, 52).lighter(100 + lift)
+        front_c = QColor(248, 201, 74).lighter(100 + lift)
+        if self._pressed:
+            back_c = back_c.darker(106)
+            front_c = front_c.darker(106)
+        p.setBrush(back_c)
+        p.drawPath(back)
+        p.setBrush(front_c)
+        p.drawPath(front)
+
+        # 主窗口已弹出时，圆底内侧亮一圈
+        if self._active:
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(QColor(255, 255, 255, 150), max(1.2, r * 0.04)))
+            inset = r * 0.055
+            p.drawEllipse(disc.adjusted(inset, inset, -inset, -inset))
+        p.setPen(Qt.NoPen)
 
     # ---------------------------------------------------------- 鼠标
     def mousePressEvent(self, event):  # noqa: N802
