@@ -887,10 +887,14 @@ class FullscreenVideo(QWidget):
         self._cursor_timer.setInterval(150)
         self._cursor_timer.timeout.connect(self._poll_cursor)
 
+        # 回调存成属性：关窗口时要精确断开，不能用 disconnect() 一把抓
+        # （播放器是共享的，全断会把预览窗格自己的连接也砍掉）
+        self._cb_state = lambda *_: self._sync_state()
+        self._cb_dur = lambda *_: self._on_position(0)
         if player is not None:
-            player.playbackStateChanged.connect(lambda *_: self._sync_state())
+            player.playbackStateChanged.connect(self._cb_state)
             player.positionChanged.connect(self._on_position)
-            player.durationChanged.connect(lambda *_: self._on_position(0))
+            player.durationChanged.connect(self._cb_dur)
         self._sync_state()
 
     # ------------------------------------------------------------ 控制条
@@ -927,6 +931,12 @@ class FullscreenVideo(QWidget):
         self._show_bar()
 
     def _sync_state(self) -> None:
+        try:
+            self._sync_state_impl()
+        except RuntimeError:
+            pass
+
+    def _sync_state_impl(self) -> None:
         p = self._player
         playing = (p is not None
                    and p.playbackState() == QMediaPlayer.PlaybackState.PlayingState)
@@ -1019,6 +1029,18 @@ class FullscreenVideo(QWidget):
             super().keyPressEvent(event)
 
     def closeEvent(self, event):  # noqa: N802 (Qt API)
+        # 播放器是共用的，窗口关掉后它还在跑，必须断开这些回调，
+        # 否则会抛 "Internal C++ object (FullscreenVideo) already deleted"
+        p = self._player
+        if p is not None:
+            for sig, slot in ((p.playbackStateChanged, getattr(self, "_cb_state", None)),
+                              (p.positionChanged, self._on_position),
+                              (p.durationChanged, getattr(self, "_cb_dur", None))):
+                try:
+                    if slot is not None:
+                        sig.disconnect(slot)
+                except Exception:
+                    pass
         self._cursor_timer.stop()
         self.bar.close()
         self.unsetCursor()
