@@ -125,6 +125,14 @@ def main() -> int:
     check("点三角后前面几级恢复",
           not c._parents_hidden and all(b.isVisible() for b in c._boxes))
     check("恢复后三角消失", not c._edge.isVisible())
+    # 展开后要"所有级都露出来"：必要时压缩预览，而不是让列横向滚动
+    xs = [b.x() for b in c._boxes]
+    check("各列位置不重叠", all(b2 > b1 for b1, b2 in zip(xs, xs[1:])), str(xs))
+    inner = c._scroll.widget()
+    vp = c._scroll.viewport().width()
+    check("展开后所有级都在视野内（不需要横向滚动）",
+          inner.width() <= vp + 2, f"inner={inner.width()} vp={vp}")
+    check("展开时预览只是被压缩、没有关掉", win.preview_enabled)
 
     win.set_view(win.VIEW_DETAIL)
     pump(500)
