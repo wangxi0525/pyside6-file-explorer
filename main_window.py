@@ -2260,6 +2260,7 @@ class CascadeView(QWidget):
         self._paths: list[str] = []
         self._active = -1
         self._parents_hidden = False      # 前面的几级是否收成了小三角
+        self.keep_natural_mode = False    # 选了媒体之后：列宽不再被压缩
         self._c = THEMES["light"]
         self.show_hidden = False
         self.sort_key = "name"      # 由 Explorer 同步过来，和主视图保持一致
@@ -2351,6 +2352,7 @@ class CascadeView(QWidget):
         for box in self._boxes[:-1]:
             box.hide()
         self._parents_hidden = True
+        self.keep_natural_mode = False
         self._rebalance(scroll=True)
         self._repaint_all()
         self._place_edge()
@@ -2363,6 +2365,7 @@ class CascadeView(QWidget):
             box.show()
             box.setFixedWidth(int(box.property("natural_w") or self.COL_MIN))
         self._parents_hidden = False
+        self.keep_natural_mode = False
         self._fit_all_widths()          # 展开就把所有级一次铺开，别让它们互相挤
         self._repaint_all()
         self._place_edge()
@@ -2387,6 +2390,7 @@ class CascadeView(QWidget):
         """
         if self._parents_hidden or not self._boxes:
             return
+        self.keep_natural_mode = True
         for box in self._boxes:
             box.setFixedWidth(int(box.property("natural_w") or self.COL_MIN))
         self._sync_inner_width()
@@ -2525,8 +2529,15 @@ class CascadeView(QWidget):
 
     def resizeEvent(self, event):  # noqa: N802 (Qt API)
         super().resizeEvent(event)
-        # 窗口/预览一变宽窄就重新分配，并把最右那列拉回视野
-        self._rebalance(scroll=True)
+        # 选中过媒体：列宽按自然值摆，宁可横向滚动也不压缩
+        if self.keep_natural_mode and not self._parents_hidden and self._boxes:
+            for box in self._boxes:
+                box.setFixedWidth(int(box.property("natural_w") or self.COL_MIN))
+            self._sync_inner_width()
+            QTimer.singleShot(0, self._scroll_to_end)
+        else:
+            # 窗口/预览一变宽窄就重新分配，并把最右那列拉回视野
+            self._rebalance(scroll=True)
         self._repaint_all()
         self._place_edge()
 
