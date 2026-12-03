@@ -2368,6 +2368,17 @@ class CascadeView(QWidget):
         self._place_edge()
         self.parents_visibility_changed.emit(False)
 
+    def refit(self) -> None:
+        """外部宽度变了（比如预览被压缩）之后重新铺一遍，所有列都要露全。"""
+        if len(self._boxes) <= 1:
+            return
+        if self._parents_hidden:
+            self._rebalance(scroll=True)
+        else:
+            self._fit_all_widths()
+        self._repaint_all()
+        self._place_edge()
+
     def natural_total_width(self) -> int:
         """所有列按自然宽度加起来要多少。"""
         return sum(int(b.property("natural_w") or self.COL_MIN) for b in self._boxes)
@@ -2405,13 +2416,21 @@ class CascadeView(QWidget):
             inner.update()
 
     def _place_edge(self) -> None:
-        """小三角贴在左边、竖直居中；只有收起状态才露出来。"""
+        """小三角常驻：收起态在最左边（▶ 展开），展开态贴在最后一列右缘（◀ 收起）。"""
         self._edge.set_collapsed(self._parents_hidden)
-        if not self._parents_hidden or len(self._boxes) <= 1:
+        if len(self._boxes) <= 1:
             self._edge.hide()
             return
+
+        if self._parents_hidden:
+            x = 2
+        else:
+            # 展开时贴住最后一列的右边缘（也就是和预览的交界）
+            inner = sum(b.width() for b in self._boxes)
+            x = max(2, min(inner, self._scroll.viewport().width()) - self._edge.width())
+
         old_geo = self._edge.geometry()
-        self._edge.move(2, max(0, (self.height() - self._edge.height()) // 2))
+        self._edge.move(x, max(0, (self.height() - self._edge.height()) // 2))
         self._edge.show()
         self._edge.raise_()
         if old_geo != self._edge.geometry():
@@ -2787,7 +2806,8 @@ class Explorer(QMainWindow):
         self._preview_manual = False    # 用户手动拖过分隔条后，本次会话不再自动调宽
         self._preview_wide = False      # 当前是不是"要看清内容"的宽预览（媒体/文本）
         self._cascade_auto_closed = False
-        self._cascade_toggling = False      # 正在联动压缩/恢复预览，避免回调打转   # 级联里预览是"被自动收起"的，选中媒体时可自动再开
+        self._cascade_toggling = False
+        self._preview_w_before_expand = 0   # 展开前预览的宽度，收起时还原      # 正在联动压缩/恢复预览，避免回调打转   # 级联里预览是"被自动收起"的，选中媒体时可自动再开
         self._advancing = False             # 正在自动切下一个媒体（防重入）
         self._press_pos = None          # 拖拽起点的按下位置
         self._hl_item = None            # 拖动经过时高亮的目标行
@@ -4947,7 +4967,7 @@ class Explorer(QMainWindow):
         self.splitter.setSizes([sizes[0], max(160, total - sizes[0] - preview_w),
                                 preview_w] + tail)
         self._cascade_toggling = False
-        QTimer.singleShot(0, self.cascade.expand_parents)   # 按新宽度重新铺
+        QTimer.singleShot(0, self.cascade.refit)   # 预览变窄了，按新宽度重新铺
 
     def _on_cascade_selection(self, path: str):
         if path:

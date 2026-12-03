@@ -109,7 +109,9 @@ def main() -> int:
     c._expand(1, sub2)
     pump(400)
     check("级联展开出 3 列", len(c._boxes) == 3, str(len(c._boxes)))
-    check("展开状态下没有三角", not c._parents_hidden and not c._edge.isVisible())
+    check("展开状态下三角也在（朝左，可收起）",
+          not c._parents_hidden and c._edge.isVisible()
+          and not c._edge._collapsed)
 
     win._on_cascade_selection(mp4)      # 相当于在最后一级选中视频
     pump(1200)
@@ -119,12 +121,14 @@ def main() -> int:
           and not any(b.isVisible() for b in c._boxes[:-1]))
     check("左侧出现小三角", c._edge.isVisible())
     check("小三角朝右（表示可展开）", c._edge._collapsed)
+    check("收起态三角回到最左边", c._edge.x() <= 4, str(c._edge.x()))
 
     c._edge.click()
     pump(600)
     check("点三角后前面几级恢复",
           not c._parents_hidden and all(b.isVisible() for b in c._boxes))
-    check("恢复后三角消失", not c._edge.isVisible())
+    check("恢复后三角仍可点（朝左可再收起）",
+          c._edge.isVisible() and not c._edge._collapsed)
     # 展开后要"所有级都露出来"：必要时压缩预览，而不是让列横向滚动
     xs = [b.x() for b in c._boxes]
     check("各列位置不重叠", all(b2 > b1 for b1, b2 in zip(xs, xs[1:])), str(xs))
