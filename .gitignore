@@ -60,3 +60,13 @@ build_pack/
 # 调试残留（临时探针脚本与备用构建目录）
 _probe_*.py
 *_dbg/
+
+# 测试过程中生成的临时截图
+shot_*.png
+!shot_about.png
+!shot_ball_mode.png
+!shot_ball_only.png
+!shot_cascade*.png
+!shot_computer.png
+!shot_detail.png
+!shot_dual*.png
