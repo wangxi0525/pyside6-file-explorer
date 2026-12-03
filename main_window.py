@@ -3282,9 +3282,10 @@ class Explorer(QMainWindow):
         # 窗口会一缩一放像抽搐，用户要的是"点了就播，别动我的版面"
         if self.view_mode != self.VIEW_CASCADE:
             self._fit_preview_width(path)
-        # 级联模式下：列宽保持自然值，预览只压不放，保证所有列都完整可见
-        if self.view_mode == self.VIEW_CASCADE and hasattr(self, "cascade"):
-            QTimer.singleShot(0, self._fit_cascade_preview)
+        # 级联模式下：完全不调宽度。只在显示前把预览"上锁"到当前宽度，
+        # 免得视频面板一挂上去把预览撑宽、再被弹回来（就是那下闪现）
+        if self.view_mode == self.VIEW_CASCADE and hasattr(self, "preview"):
+            self.preview.setMaximumWidth(max(200, self.preview.width()))
         ext = os.path.splitext(path)[1].lower()
         if ext in IMAGE_EXTS:
             self.preview.show_image(path)
@@ -3673,12 +3674,7 @@ class Explorer(QMainWindow):
         self._place_preview_toggle()
         self._place_collapse_btn()
         self._refit_preview_on_resize()
-        # 最大化/还原后，列会被撑开的预览挤出去，这里再夹一次（只压不放）
-        if getattr(self, "preview_enabled", False):
-            try:
-                self._fit_cascade_preview()
-            except Exception:
-                pass
+        # 级联模式下不自动调整宽度（用户明确要求"点了就别动"）
 
     def _refit_preview_on_resize(self) -> None:
         """窗口变宽变窄时，预览窗格宽度跟着重算。
@@ -5073,7 +5069,10 @@ class Explorer(QMainWindow):
             return
 
         self.request_preview(path)
-        self._fit_preview_width(path)
+        # 级联里不按类型重设预览宽度——之前就是这一行让窗口"先变宽再缩回"，
+        # 也是收起后再点文件又变窄的原因
+        if self.view_mode != self.VIEW_CASCADE:
+            self._fit_preview_width(path)
 
     def _cascade_context_menu(self, global_pos):
         sel = self.cascade.selected_paths()
