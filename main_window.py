@@ -2437,7 +2437,8 @@ class CascadeView(QWidget):
     def _place_edge(self) -> None:
         """小三角常驻：收起态在最左边（▶ 展开），展开态贴在最后一列右缘（◀ 收起）。"""
         self._edge.set_collapsed(self._parents_hidden)
-        if len(self._boxes) <= 1:
+        # 不在级联视图时（被表格视图顶掉）就别露出来，否则三角会飘在表格上
+        if len(self._boxes) <= 1 or not self.isVisible():
             self._edge.hide()
             return
 
@@ -3270,9 +3271,9 @@ class Explorer(QMainWindow):
         # 窗口会一缩一放像抽搐，用户要的是"点了就播，别动我的版面"
         if self.view_mode != self.VIEW_CASCADE:
             self._fit_preview_width(path)
-        # 级联模式下只保证列宽不被压缩，分隔条位置交给用户自己掌握
+        # 级联模式下：列宽保持自然值，预览只压不放，保证所有列都完整可见
         if self.view_mode == self.VIEW_CASCADE and hasattr(self, "cascade"):
-            QTimer.singleShot(0, self.cascade.keep_natural)
+            QTimer.singleShot(0, self._fit_cascade_preview)
         ext = os.path.splitext(path)[1].lower()
         if ext in IMAGE_EXTS:
             self.preview.show_image(path)
@@ -3658,6 +3659,9 @@ class Explorer(QMainWindow):
         self._place_preview_toggle()
         self._place_collapse_btn()
         self._refit_preview_on_resize()
+        # 最大化/还原后，列会被撑开的预览挤出去，这里再夹一次（只压不放）
+        if getattr(self, "preview_enabled", False):
+            self._fit_cascade_preview()
 
     def _refit_preview_on_resize(self) -> None:
         """窗口变宽变窄时，预览窗格宽度跟着重算。
@@ -4962,38 +4966,27 @@ class Explorer(QMainWindow):
         self._sync_side_selection(path)
 
     def _fit_cascade_preview(self) -> None:
-        """级联里选中媒体后：列宽保持自然值，宽度不够就压缩预览来让位。
+        """级联里选中媒体后：把预览**只压不放**到一个刚好放得下所有列的宽度。
 
-        只在**进入级联后第一次**选中媒体时调一次，之后不再动分隔条——
-        否则每点一个文件预览就一缩一放，窗口看着像在抽搐。
+        只减不增是关键：预览不会再自己长回去，所以不会出现"压缩后又展开"的抽搐。
+        列宽始终是自然值，一列都不会被压窄。
         """
         if not self.preview_enabled or self.view_mode != self.VIEW_CASCADE:
-            return
-        if self._cascade_fit_done:
-            self.cascade.keep_natural()
             return
         sizes = self.splitter.sizes()
         if len(sizes) < 3:
             return
         total = sum(sizes) or self.centralWidget().width()
         need = self.cascade.natural_total_width()
-        cur_cascade = total - sizes[0] - sizes[2]
-        if need <= cur_cascade:              # 现在的位置就放得下，不用动预览
-            self._cascade_fit_done = True
+        floor = max(190, self.preview.minimumWidth())
+        want = max(floor, total - sizes[0] - need - 8)
+        if want >= sizes[2]:                 # 现宽已经够窄，不动
             self.cascade.keep_natural()
             return
-        preview_w = max(200, total - sizes[0] - need)   # 压到刚好够，最少留 200
-        if preview_w >= sizes[2]:
-            self._cascade_fit_done = True
-            self.cascade.keep_natural()
-            return
-        if not self._preview_w_before_expand:
-            self._preview_w_before_expand = sizes[2]
         self._cascade_toggling = True
-        self.splitter.setSizes([sizes[0], max(160, total - sizes[0] - preview_w),
-                                preview_w] + [0] * (len(sizes) - 3))
+        self.splitter.setSizes([sizes[0], max(160, total - sizes[0] - want), want]
+                               + [0] * (len(sizes) - 3))
         self._cascade_toggling = False
-        self._cascade_fit_done = True
         QTimer.singleShot(0, self.cascade.keep_natural)
 
     def _on_cascade_parents_toggled(self, collapsed: bool) -> None:
