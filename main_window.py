@@ -2783,7 +2783,8 @@ class Explorer(QMainWindow):
         self._cascade_auto_closed = False
         self._cascade_toggling = False
         self._preview_w_before_expand = 0   # 展开前预览的宽度，收起时还原
-        self._cascade_fit_done = False      # 本次进级联是否已经调过一次预览宽度      # 正在联动压缩/恢复预览，避免回调打转   # 级联里预览是"被自动收起"的，选中媒体时可自动再开
+        self._cascade_fit_done = False      # 本次进级联是否已经调过一次预览宽度
+        self._preview_hid_by_cascade = False  # 预览是被级联自动收起的（切走要还回来）      # 正在联动压缩/恢复预览，避免回调打转   # 级联里预览是"被自动收起"的，选中媒体时可自动再开
         self._advancing = False             # 正在自动切下一个媒体（防重入）
         self._press_pos = None          # 拖拽起点的按下位置
         self._hl_item = None            # 拖动经过时高亮的目标行
@@ -4487,6 +4488,11 @@ class Explorer(QMainWindow):
             self._cascade_auto_closed = True
         elif mode != self.VIEW_CASCADE:
             self._cascade_auto_closed = False
+            # 在级联里被自动收起的预览，切到别的视图要还回来，
+            # 否则图标/列表视图没有预览，列表/预览交界那个小三角也不见了
+            if not self.preview_enabled and getattr(self, "_preview_hid_by_cascade", False):
+                self.toggle_preview()
+            self._preview_hid_by_cascade = False
             # 离开级联就把收起的列还原，下次进来还是正常多列
             self.preview.setMaximumWidth(16777215)
             self._preview_manual = False
@@ -5018,6 +5024,9 @@ class Explorer(QMainWindow):
             if self.preview_enabled:
                 self.preview.setMaximumWidth(16777215)   # 别把上限留在这儿
                 self.toggle_preview()          # 收起预览，把宽度让给列（F12 可再开）
+                # 记成"自动收起的"：之后点视频/音频要能自动再弹出来
+                self._cascade_auto_closed = True
+                self._preview_hid_by_cascade = True
             QTimer.singleShot(0, self.cascade.refit)
             return
 
