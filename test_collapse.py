@@ -126,7 +126,8 @@ def main() -> int:
           and not any(b.isVisible() for b in c._boxes[:-1]))
     check("左侧出现小三角", c._edge.isVisible())
     check("小三角朝右（表示可展开）", c._edge._collapsed)
-    check("收起态三角回到最左边", c._edge.x() <= 4, str(c._edge.x()))
+    check("收起态三角也贴在预览左边（不跳到最左）",
+          c._edge.x() > 10, str(c._edge.x()))
 
     c._edge.click()
     pump(600)

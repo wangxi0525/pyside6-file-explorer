@@ -2379,6 +2379,21 @@ class CascadeView(QWidget):
         self._repaint_all()
         self._place_edge()
 
+    def keep_natural(self) -> None:
+        """把各列恢复成自然宽度，不压缩（宁可横向滚动）。
+
+        选中视频/音频时预览会变宽，如果放任 _rebalance 去削列，文件框就越来越窄，
+        名字全被截断——用户明确要的是"列不被压缩"。
+        """
+        if self._parents_hidden or not self._boxes:
+            return
+        for box in self._boxes:
+            box.setFixedWidth(int(box.property("natural_w") or self.COL_MIN))
+        self._sync_inner_width()
+        self._repaint_all()
+        self._place_edge()
+        QTimer.singleShot(0, self._scroll_to_end)
+
     def natural_total_width(self) -> int:
         """所有列按自然宽度加起来要多少。"""
         return sum(int(b.property("natural_w") or self.COL_MIN) for b in self._boxes)
@@ -2422,12 +2437,8 @@ class CascadeView(QWidget):
             self._edge.hide()
             return
 
-        if self._parents_hidden:
-            x = 2
-        else:
-            # 展开时贴住最后一列的右边缘（也就是和预览的交界）
-            inner = sum(b.width() for b in self._boxes)
-            x = max(2, min(inner, self._scroll.viewport().width()) - self._edge.width())
+        # 收/放两种状态都贴在"视频（预览）左边"这条线上，位置别跳
+        x = max(2, self._scroll.viewport().width() - self._edge.width())
 
         old_geo = self._edge.geometry()
         self._edge.move(x, max(0, (self.height() - self._edge.height()) // 2))
@@ -3244,6 +3255,9 @@ class Explorer(QMainWindow):
         """按类型选预览方式：图片 / 视频 / 音频 / 文本 / 普通文件信息。"""
         # 先按类型把窗格宽度调到位，再渲染内容（媒体/文本要更宽）
         self._fit_preview_width(path)
+        # 预览变宽会把级联的列挤窄，这里再把列宽拉回自然值
+        if self.view_mode == self.VIEW_CASCADE and hasattr(self, "cascade"):
+            QTimer.singleShot(0, self.cascade.keep_natural)
         ext = os.path.splitext(path)[1].lower()
         if ext in IMAGE_EXTS:
             self.preview.show_image(path)
