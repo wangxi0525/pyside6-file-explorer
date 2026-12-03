@@ -31,6 +31,58 @@ sys.path.insert(0, APP_DIR)
 # python.exe 共享，GetConsoleProcessList 返回 2，此时 FreeConsole 不能调
 #（会影响父进程），结果窗口一直留在屏幕上。
 # ---------------------------------------------------------------------------
+def _install_crash_log():
+    """把未捕获异常写到 %APPDATA%\\QtExplorer\\crash.log。
+
+    打包成 exe（--windowed）后没有控制台，出错时什么都看不到，
+    只能看"窗口闪一下没了"。有了这个日志才查得动。
+    """
+    import traceback
+
+    def hook(exc_type, exc, tb):
+        try:
+            base = os.path.join(
+                os.environ.get("APPDATA") or os.path.expanduser("~"), "QtExplorer")
+            os.makedirs(base, exist_ok=True)
+            with open(os.path.join(base, "crash.log"), "a", encoding="utf-8") as f:
+                import datetime
+                f.write(f"\n===== {datetime.datetime.now():%Y-%m-%d %H:%M:%S} =====\n")
+                traceback.print_exception(exc_type, exc, tb, file=f)
+        except Exception:
+            pass
+        traceback.print_exception(exc_type, exc, tb)
+
+    sys.excepthook = hook
+
+
+def _has_visible_main_window() -> bool:
+    """Windows 上找一下有没有已经显示的主窗口（标题里带程序名）。"""
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        u32 = ctypes.windll.user32
+        found = []
+
+        @ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+        def cb(hwnd, _):
+            if not u32.IsWindowVisible(hwnd):
+                return True
+            buf = ctypes.create_unicode_buffer(512)
+            u32.GetWindowTextW(hwnd, buf, 512)
+            if "资源管理器" in buf.value:
+                found.append(True)
+                return False
+            return True
+
+        u32.EnumWindows(cb, 0)
+        return bool(found)
+    except Exception:
+        return False
+
+
 def _suppress_console():
     if os.name != "nt":
         return
@@ -142,6 +194,7 @@ def want_ball_mode() -> bool:
 
 
 def main():
+    _install_crash_log()
     enable_dpi_awareness()
 
     ball_mode = want_ball_mode()
@@ -154,6 +207,21 @@ def main():
             try:
                 from ball_mode import activate_running_instance
                 activate_running_instance()
+                import time as _t
+                _t.sleep(0.4)          # 等对方把窗口弹出来
+            except Exception:
+                pass
+        # 没看到窗口就给句人话：不然新进程秒退，用户只会看到"闪一下就没了"
+        if not _has_visible_main_window():
+            try:
+                # 必须用别名导入：在函数里直接 import QApplication 会让它变成
+                # 局部变量，后面 226 行的 QApplication(sys.argv) 就 UnboundLocalError
+                from PySide6.QtWidgets import QApplication as _App
+                from PySide6.QtWidgets import QMessageBox as _MB
+                _app = _App(sys.argv)
+                _MB.information(
+                    None, "Qt 资源管理器",
+                    "程序已经在运行了。\n\n请到右下角托盘图标、或者点悬浮球打开主窗口。")
             except Exception:
                 pass
         return              # 本进程退出

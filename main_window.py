@@ -3349,7 +3349,7 @@ class Explorer(QMainWindow):
         if index == 1 and not self.dual.isVisible():   # 0=侧栏|内容，1=内容|预览
             self._preview_manual = True
         # 用户自己拖过：解除级联给预览设的上限，别跟人较劲
-        if not getattr(self, "_cascade_toggling", False):
+        if not getattr(self, "_cascade_toggling", False) and hasattr(self, "preview"):
             self.preview.setMaximumWidth(16777215)
 
     def _current_names(self) -> list[str]:
@@ -3675,7 +3675,10 @@ class Explorer(QMainWindow):
         self._refit_preview_on_resize()
         # 最大化/还原后，列会被撑开的预览挤出去，这里再夹一次（只压不放）
         if getattr(self, "preview_enabled", False):
-            self._fit_cascade_preview()
+            try:
+                self._fit_cascade_preview()
+            except Exception:
+                pass
 
     def _refit_preview_on_resize(self) -> None:
         """窗口变宽变窄时，预览窗格宽度跟着重算。
@@ -4986,7 +4989,14 @@ class Explorer(QMainWindow):
         只减不增是关键：预览不会再自己长回去，所以不会出现"压缩后又展开"的抽搐。
         列宽始终是自然值，一列都不会被压窄。
         """
-        if not self.preview_enabled or self.view_mode != self.VIEW_CASCADE:
+        if not getattr(self, "preview_enabled", False):
+            return
+        if getattr(self, "view_mode", None) != self.VIEW_CASCADE:
+            return
+        # 启动时如果上次停在级联视图，resizeEvent 可能先于 splitter/cascade 创建，
+        # 这里必须挡住——否则 show() 期间抛异常，窗口直接不出现（闪崩）
+        if not hasattr(self, "cascade") or not hasattr(self, "splitter") \
+                or not hasattr(self, "preview"):
             return
         sizes = self.splitter.sizes()
         if len(sizes) < 3:
