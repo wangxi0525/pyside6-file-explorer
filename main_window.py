@@ -2248,7 +2248,6 @@ class CascadeView(QWidget):
     COL_PAD = 46             # 图标 + 左右内边距 + 竖向滚动条
     COVER = 0.9              # 列宽要能容下 90% 的条目名
 
-    parents_visibility_changed = Signal(bool)   # 前面几级 收起(True)/展开(False)
     path_changed = Signal(str)        # 最右列目录发生变化
     selection_changed = Signal(str)   # 选中项变化（空串表示没有选中）
     open_file = Signal(str)           # 双击文件交给外部打开
@@ -2259,16 +2258,11 @@ class CascadeView(QWidget):
         self._boxes: list[QWidget] = []     # 每列的容器（列头 + 列表）
         self._paths: list[str] = []
         self._active = -1
-        self._parents_hidden = False      # 前面的几级是否收成了小三角
         self.keep_natural_mode = False    # 选了媒体之后：列宽不再被压缩
         self._c = THEMES["light"]
         self.show_hidden = False
         self.sort_key = "name"      # 由 Explorer 同步过来，和主视图保持一致
 
-        # 收起前面几级后露出的小三角（点它展开）
-        self._edge = EdgeTriangle(self)
-        self._edge.clicked.connect(self.toggle_parents)
-        self._edge.hide()
         self.sort_desc = False
         self.context_menu_handler = None   # Explorer 注入：fn(pos)
         self.move_handler = None           # Explorer 注入：fn(sources, dest)
@@ -2344,63 +2338,27 @@ class CascadeView(QWidget):
         width = _cover_width(QFontMetrics(lst.font()), names, self.COVER) + self.COL_PAD
         return max(self.COL_MIN, min(self.COL_MAX, width))
 
-    # ---------------- 把前面几级收成一个小三角
-    def collapse_parents(self) -> None:
-        """收起除最后一列以外的所有列（看视频时给画面腾地方）。"""
-        if len(self._boxes) <= 1 or self._parents_hidden:
-            return
-        for box in self._boxes[:-1]:
-            box.hide()
-        self._parents_hidden = True
-        self.keep_natural_mode = False
-        # 最后一列保持自己的宽度，不要铺满——空间是留给预览的
-        if self._boxes:
-            last = self._boxes[-1]
-            last.setFixedWidth(int(last.property("natural_w") or self.COL_MIN))
-        self._sync_inner_width()
-        self._repaint_all()
-        self._place_edge()
-        self.parents_visibility_changed.emit(True)
-
-    def expand_parents(self) -> None:
-        if not self._parents_hidden:
-            return
-        for box in self._boxes:
-            box.show()
-            box.setFixedWidth(int(box.property("natural_w") or self.COL_MIN))
-        self._parents_hidden = False
-        self.keep_natural_mode = False
-        self._fit_all_widths()          # 展开就把所有级一次铺开，别让它们互相挤
-        self._repaint_all()
-        self._place_edge()
-        self.parents_visibility_changed.emit(False)
-
-    def refit(self) -> None:
-        """外部宽度变了（比如预览被压缩）之后重新铺一遍，所有列都要露全。"""
-        if len(self._boxes) <= 1:
-            return
-        if self._parents_hidden:
-            self._rebalance(scroll=True)
-        else:
-            self._fit_all_widths()
-        self._repaint_all()
-        self._place_edge()
-
     def keep_natural(self) -> None:
         """把各列恢复成自然宽度，不压缩（宁可横向滚动）。
 
         选中视频/音频时预览会变宽，如果放任 _rebalance 去削列，文件框就越来越窄，
         名字全被截断——用户明确要的是"列不被压缩"。
         """
-        if self._parents_hidden or not self._boxes:
+        if not self._boxes:
             return
         self.keep_natural_mode = True
         for box in self._boxes:
             box.setFixedWidth(int(box.property("natural_w") or self.COL_MIN))
         self._sync_inner_width()
         self._repaint_all()
-        self._place_edge()
         QTimer.singleShot(0, self._scroll_to_end)
+
+    def refit(self) -> None:
+        """外部宽度变了（预览变宽/变窄）之后重新铺一遍，保证所有列都完整可见。"""
+        if len(self._boxes) <= 1:
+            return
+        self._fit_all_widths()
+        self._repaint_all()
 
     def last_column_width(self) -> int:
         if not self._boxes:
@@ -2429,12 +2387,6 @@ class CascadeView(QWidget):
                 box.setFixedWidth(each)
         self._sync_inner_width()
 
-    def toggle_parents(self) -> None:
-        if self._parents_hidden:
-            self.expand_parents()
-        else:
-            self.collapse_parents()
-
     def _repaint_all(self) -> None:
         """整块重画：隐藏/显示列、挪小三角之后，原位不会自动擦掉，
         最大化或拖窗口时就会看到"残影"。"""
@@ -2444,24 +2396,6 @@ class CascadeView(QWidget):
         inner = self._scroll.widget()
         if inner is not None:
             inner.update()
-
-    def _place_edge(self) -> None:
-        """小三角常驻：收起态在最左边（▶ 展开），展开态贴在最后一列右缘（◀ 收起）。"""
-        self._edge.set_collapsed(self._parents_hidden)
-        # 不在级联视图时（被表格视图顶掉）就别露出来，否则三角会飘在表格上
-        if len(self._boxes) <= 1 or not self.isVisible():
-            self._edge.hide()
-            return
-
-        # 收/放两种状态都贴在"视频（预览）左边"这条线上，位置别跳
-        x = max(2, self._scroll.viewport().width() - self._edge.width())
-
-        old_geo = self._edge.geometry()
-        self._edge.move(x, max(0, (self.height() - self._edge.height()) // 2))
-        self._edge.show()
-        self._edge.raise_()
-        if old_geo != self._edge.geometry():
-            self.update(old_geo)          # 只擦旧位置那一小块
 
     def _sync_inner_width(self) -> None:
         """让滚动区里的容器足够宽，否则列会互相压在一起。"""
@@ -2494,15 +2428,6 @@ class CascadeView(QWidget):
         if avail <= 0:
             avail = self.width()
         if avail <= 0:
-            return
-
-        if self._parents_hidden:
-            # 前面都收起来了：只留最后一列，直接铺满
-            for box in self._boxes[:-1]:
-                box.setFixedWidth(0)
-            if self._boxes:
-                self._boxes[-1].setFixedWidth(max(self.COL_MIN, avail))
-            self._sync_inner_width()
             return
 
         if not squeeze:
@@ -2542,7 +2467,7 @@ class CascadeView(QWidget):
     def resizeEvent(self, event):  # noqa: N802 (Qt API)
         super().resizeEvent(event)
         # 选中过媒体：列宽按自然值摆，宁可横向滚动也不压缩
-        if self.keep_natural_mode and not self._parents_hidden and self._boxes:
+        if self.keep_natural_mode and self._boxes:
             for box in self._boxes:
                 box.setFixedWidth(int(box.property("natural_w") or self.COL_MIN))
             self._sync_inner_width()
@@ -2551,7 +2476,6 @@ class CascadeView(QWidget):
             # 窗口/预览一变宽窄就重新分配，并把最右那列拉回视野
             self._rebalance(scroll=True)
         self._repaint_all()
-        self._place_edge()
 
     def _fill(self, lst: QListWidget, path: str) -> None:
         lst.clear()
@@ -2617,12 +2541,7 @@ class CascadeView(QWidget):
         self._cols.append(lst)
         self._paths.append(path)
         self._active = idx + 1
-        if self._parents_hidden:
-            # 收起状态下继续往下点：新出现的前几级也一起藏起来
-            for b in self._boxes[:-1]:
-                b.hide()
         self._rebalance(scroll=True)
-        self._place_edge()
         self.path_changed.emit(path)
         self.selection_changed.emit(path)   # 预览跟着显示这个文件夹
 
@@ -3034,8 +2953,6 @@ class Explorer(QMainWindow):
         self.cascade = CascadeView()
         self.cascade.path_changed.connect(self._on_cascade_path)
         self.cascade.selection_changed.connect(self._on_cascade_selection)
-        self.cascade.parents_visibility_changed.connect(
-            self._on_cascade_parents_toggled)
         self.cascade.open_file.connect(open_in_explorer)
         self.cascade.context_menu_handler = self._cascade_context_menu
         self.cascade.move_handler = self.move_paths
@@ -3681,7 +3598,12 @@ class Explorer(QMainWindow):
         self._place_preview_toggle()
         self._place_collapse_btn()
         self._refit_preview_on_resize()
-        # 级联模式下不自动调整宽度（用户明确要求"点了就别动"）
+        # 级联模式下：窗口尺寸变了（最大化/还原/拉边框）就重算一次，
+        # 保证列表完整可见，代价是视频窗格跟着变——用户要的就是这个优先级
+        if (getattr(self, "view_mode", None) == self.VIEW_CASCADE
+                and getattr(self, "preview_enabled", False)
+                and hasattr(self, "cascade")):
+            self._schedule_cascade_fit()
 
     def _refit_preview_on_resize(self) -> None:
         """窗口变宽变窄时，预览窗格宽度跟着重算。
@@ -4544,8 +4466,6 @@ class Explorer(QMainWindow):
         elif mode != self.VIEW_CASCADE:
             self._cascade_auto_closed = False
             # 离开级联就把收起的列还原，下次进来还是正常多列
-            if hasattr(self, "cascade"):
-                self.cascade.expand_parents()
             self.preview.setMaximumWidth(16777215)
             self._preview_manual = False
         self._sync_view_buttons()
@@ -4987,6 +4907,16 @@ class Explorer(QMainWindow):
         self._update_nav_buttons()
         self._sync_side_selection(path)
 
+    def _schedule_cascade_fit(self) -> None:
+        """窗口尺寸变化后重排一次（防抖 120ms，避免最大化动画期间狂调）。"""
+        t = getattr(self, "_cascade_fit_timer", None)
+        if t is None:
+            t = QTimer(self)
+            t.setSingleShot(True)
+            t.timeout.connect(self._prelock_cascade_preview)
+            self._cascade_fit_timer = t
+        t.start(120)
+
     def _prelock_cascade_preview(self) -> None:
         """级联里开预览前先定宽：按"列要多宽"倒推出预览能占多少，然后锁死。
 
@@ -4998,7 +4928,7 @@ class Explorer(QMainWindow):
         total = sum(sizes) or self.centralWidget().width()
         need = self.cascade.natural_total_width()
         floor = max(200, self.preview.minimumWidth())
-        want = max(floor, total - sizes[0] - need - 8)
+        want = max(floor, total - sizes[0] - need - 24)   # 24 给竖向滚动条留位置
         # 级联里宽度说了算的是这里，先关掉"按内容自动定宽"，否则刚设好就被改回去
         self._preview_manual = True
         self._cascade_toggling = True
@@ -5042,42 +4972,6 @@ class Explorer(QMainWindow):
         self._cascade_toggling = False
         QTimer.singleShot(0, self.cascade.keep_natural)
 
-    def _on_cascade_parents_toggled(self, collapsed: bool) -> None:
-        """展开前面几级时压缩预览宽度，让所有级都露出来；收起时再还回去。"""
-        if self._cascade_toggling:
-            return
-        if not self.preview_enabled:
-            return
-        sizes = self.splitter.sizes()
-        if len(sizes) < 3:
-            return
-        total = sum(sizes) or self.centralWidget().width()
-        tail = [0] * (len(sizes) - 3)
-
-        if collapsed:
-            # 收起：最后一级保持原宽度，把省下来的空间全部给预览（视频变宽）
-            last_w = self.cascade.last_column_width() or 300
-            preview_w = max(200, total - sizes[0] - last_w)
-            self._cascade_toggling = True
-            self.preview.setMaximumWidth(16777215)       # 解除上限
-            self.splitter.setSizes([sizes[0], last_w, preview_w] + tail)
-            self._cascade_toggling = False
-            QTimer.singleShot(0, self.cascade.keep_natural)
-            return
-
-        # 展开：算一下列一共要多宽，不够就把预览压下来（留 200 起步）
-        need = self.cascade.natural_total_width()
-        avail = total - sizes[0]
-        if need <= avail - sizes[2]:
-            return                                  # 本来就放得下，不动预览
-        self._preview_w_before_expand = sizes[2]
-        preview_w = max(200, avail - need)
-        self._cascade_toggling = True
-        self.splitter.setSizes([sizes[0], max(160, total - sizes[0] - preview_w),
-                                preview_w] + tail)
-        self._cascade_toggling = False
-        QTimer.singleShot(0, self.cascade.refit)   # 预览变窄了，按新宽度重新铺
-
     def _on_cascade_selection(self, path: str):
         if path:
             self.update_status()
@@ -5097,16 +4991,33 @@ class Explorer(QMainWindow):
                 self._fit_preview_width(path)
             return
 
+        # 级联里选文件夹：级联本身就能看清目录结构，默认不占一块预览
+        if (self.view_mode == self.VIEW_CASCADE and os.path.isdir(path)):
+            if self.preview_enabled:
+                self.preview.setMaximumWidth(16777215)   # 别把上限留在这儿
+                self.toggle_preview()          # 收起预览，把宽度让给列（F12 可再开）
+            QTimer.singleShot(0, self.cascade.refit)
+            return
+
         self.request_preview(path)
-        # 级联里不按类型重设预览宽度——之前就是这一行让窗口"先变宽再缩回"，
-        # 也是收起后再点文件又变窄的原因
+
         if self.view_mode != self.VIEW_CASCADE:
             self._fit_preview_width(path)
-        else:
-            # 最后再统一收口：等预览真正显示出来后再按"列要多宽"定一次预览宽度。
-            # 放在最后 + 两次触发，避免被别处的自动宽度覆盖
+            return
+
+        # ---- 级联：按"预览里显示的是什么"决定宽度 ----
+        kind = preview_kind(path)
+        if kind in ("video", "audio", "text"):
+            # 媒体/文本：先把预览压到刚好，保证列完整（点文件时不闪）
             self._prelock_cascade_preview()
             QTimer.singleShot(60, self._prelock_cascade_preview)
+        else:
+            # 文件夹 / 普通文件：预览内容本身窄，解除固定宽度，
+            # 让它按内容重新定宽（之前被视频的宽度锁死，看起来像"被压扁"）
+            self.preview.setMaximumWidth(16777215)
+            self._preview_manual = False
+            self._fit_preview_width(path)
+            QTimer.singleShot(0, self.cascade.refit)
 
     def _cascade_context_menu(self, global_pos):
         sel = self.cascade.selected_paths()
