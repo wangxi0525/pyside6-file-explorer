@@ -2353,7 +2353,11 @@ class CascadeView(QWidget):
             box.hide()
         self._parents_hidden = True
         self.keep_natural_mode = False
-        self._rebalance(scroll=True)
+        # 最后一列保持自己的宽度，不要铺满——空间是留给预览的
+        if self._boxes:
+            last = self._boxes[-1]
+            last.setFixedWidth(int(last.property("natural_w") or self.COL_MIN))
+        self._sync_inner_width()
         self._repaint_all()
         self._place_edge()
         self.parents_visibility_changed.emit(True)
@@ -2397,6 +2401,12 @@ class CascadeView(QWidget):
         self._repaint_all()
         self._place_edge()
         QTimer.singleShot(0, self._scroll_to_end)
+
+    def last_column_width(self) -> int:
+        if not self._boxes:
+            return 0
+        box = self._boxes[-1]
+        return box.width() or int(box.property("natural_w") or self.COL_MIN)
 
     def natural_total_width(self) -> int:
         """所有列按自然宽度加起来要多少。"""
@@ -3059,6 +3069,7 @@ class Explorer(QMainWindow):
         # 列表/预览之间的折叠把手：列表被挤窄时可以整块收起来
         self.collapse_btn = EdgeTriangle(self.centralWidget())
         self.collapse_btn.clicked.connect(self.toggle_list_collapsed)
+        self.splitter.splitterMoved.connect(self._on_splitter_moved)
         self.stack.setMinimumWidth(0)          # 不设的话 setSizes 压不到 0
         self.splitter.setChildrenCollapsible(True)
         self.splitter.splitterMoved.connect(lambda *_: self._place_collapse_btn())
@@ -3337,6 +3348,9 @@ class Explorer(QMainWindow):
         """
         if index == 1 and not self.dual.isVisible():   # 0=侧栏|内容，1=内容|预览
             self._preview_manual = True
+        # 用户自己拖过：解除级联给预览设的上限，别跟人较劲
+        if not getattr(self, "_cascade_toggling", False):
+            self.preview.setMaximumWidth(16777215)
 
     def _current_names(self) -> list[str]:
         """当前列表里显示的条目名，按视图分别取。"""
@@ -4526,6 +4540,7 @@ class Explorer(QMainWindow):
             # 离开级联就把收起的列还原，下次进来还是正常多列
             if hasattr(self, "cascade"):
                 self.cascade.expand_parents()
+            self.preview.setMaximumWidth(16777215)
         self._sync_view_buttons()
 
         self.list_table.setColumnHidden(1, mode != self.VIEW_DETAIL)
@@ -4980,10 +4995,13 @@ class Explorer(QMainWindow):
         need = self.cascade.natural_total_width()
         floor = max(190, self.preview.minimumWidth())
         want = max(floor, total - sizes[0] - need - 8)
-        if want >= sizes[2]:                 # 现宽已经够窄，不动
+        if want >= sizes[2]:                 # 现宽已经够窄，只卡上限
+            self.preview.setMaximumWidth(want)
             self.cascade.keep_natural()
             return
         self._cascade_toggling = True
+        # 先卡住上限，否则视频面板一显示会把预览撑宽、再被我们缩回来（闪一下）
+        self.preview.setMaximumWidth(want)
         self.splitter.setSizes([sizes[0], max(160, total - sizes[0] - want), want]
                                + [0] * (len(sizes) - 3))
         self._cascade_toggling = False
@@ -5002,14 +5020,14 @@ class Explorer(QMainWindow):
         tail = [0] * (len(sizes) - 3)
 
         if collapsed:
-            # 收起：只剩最后一级，预览宽度恢复原样
-            if self._preview_w_before_expand:
-                want = self._preview_w_before_expand
-                self._preview_w_before_expand = 0
-                self._cascade_toggling = True
-                self.splitter.setSizes([sizes[0], max(160, total - sizes[0] - want),
-                                        want] + tail)
-                self._cascade_toggling = False
+            # 收起：最后一级保持原宽度，把省下来的空间全部给预览（视频变宽）
+            last_w = self.cascade.last_column_width() or 300
+            preview_w = max(200, total - sizes[0] - last_w)
+            self._cascade_toggling = True
+            self.preview.setMaximumWidth(16777215)       # 解除上限
+            self.splitter.setSizes([sizes[0], last_w, preview_w] + tail)
+            self._cascade_toggling = False
+            QTimer.singleShot(0, self.cascade.keep_natural)
             return
 
         # 展开：算一下列一共要多宽，不够就把预览压下来（留 200 起步）
