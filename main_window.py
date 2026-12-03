@@ -2258,9 +2258,15 @@ class CascadeView(QWidget):
         self._boxes: list[QWidget] = []     # 每列的容器（列头 + 列表）
         self._paths: list[str] = []
         self._active = -1
+        self._parents_hidden = False      # 前面的几级是否收成了小三角
         self._c = THEMES["light"]
         self.show_hidden = False
         self.sort_key = "name"      # 由 Explorer 同步过来，和主视图保持一致
+
+        # 收起前面几级后露出的小三角（点它展开）
+        self._edge = EdgeTriangle(self)
+        self._edge.clicked.connect(self.toggle_parents)
+        self._edge.hide()
         self.sort_desc = False
         self.context_menu_handler = None   # Explorer 注入：fn(pos)
         self.move_handler = None           # Explorer 注入：fn(sources, dest)
@@ -2336,6 +2342,42 @@ class CascadeView(QWidget):
         width = _cover_width(QFontMetrics(lst.font()), names, self.COVER) + self.COL_PAD
         return max(self.COL_MIN, min(self.COL_MAX, width))
 
+    # ---------------- 把前面几级收成一个小三角
+    def collapse_parents(self) -> None:
+        """收起除最后一列以外的所有列（看视频时给画面腾地方）。"""
+        if len(self._boxes) <= 1 or self._parents_hidden:
+            return
+        for box in self._boxes[:-1]:
+            box.hide()
+        self._parents_hidden = True
+        self._rebalance(scroll=True)
+        self._place_edge()
+
+    def expand_parents(self) -> None:
+        if not self._parents_hidden:
+            return
+        for box in self._boxes:
+            box.show()
+        self._parents_hidden = False
+        self._rebalance(scroll=True)
+        self._place_edge()
+
+    def toggle_parents(self) -> None:
+        if self._parents_hidden:
+            self.expand_parents()
+        else:
+            self.collapse_parents()
+
+    def _place_edge(self) -> None:
+        """小三角贴在左边、竖直居中；只有收起状态才露出来。"""
+        self._edge.set_collapsed(self._parents_hidden)
+        if not self._parents_hidden or len(self._boxes) <= 1:
+            self._edge.hide()
+            return
+        self._edge.move(2, max(0, (self.height() - self._edge.height()) // 2))
+        self._edge.show()
+        self._edge.raise_()
+
     def _rebalance(self, scroll: bool = False) -> None:
         """按可用宽度分配列宽：不够时从**最左边**开始压，保住右边正在看的列。
 
@@ -2354,6 +2396,14 @@ class CascadeView(QWidget):
         if avail <= 0:
             avail = self.width()
         if avail <= 0:
+            return
+
+        if self._parents_hidden:
+            # 前面都收起来了：只留最后一列，直接铺满
+            for box in self._boxes[:-1]:
+                box.setFixedWidth(0)
+            if self._boxes:
+                self._boxes[-1].setFixedWidth(max(self.COL_MIN, avail))
             return
 
         widths = [int(b.property("natural_w") or self.COL_MIN) for b in self._boxes]
@@ -2383,6 +2433,7 @@ class CascadeView(QWidget):
         super().resizeEvent(event)
         # 窗口/预览一变宽窄就重新分配，并把最右那列拉回视野
         self._rebalance(scroll=True)
+        self._place_edge()
 
     def _fill(self, lst: QListWidget, path: str) -> None:
         lst.clear()
@@ -2448,7 +2499,12 @@ class CascadeView(QWidget):
         self._cols.append(lst)
         self._paths.append(path)
         self._active = idx + 1
+        if self._parents_hidden:
+            # 收起状态下继续往下点：新出现的前几级也一起藏起来
+            for b in self._boxes[:-1]:
+                b.hide()
         self._rebalance(scroll=True)
+        self._place_edge()
         self.path_changed.emit(path)
         self.selection_changed.emit(path)   # 预览跟着显示这个文件夹
 
@@ -3106,6 +3162,10 @@ class Explorer(QMainWindow):
             return
         kind = preview_kind(path)
         if kind == "video":
+            # 级联模式下看视频：前面几级挤成一条没什么用，收成小三角给画面腾地方
+            if (self.view_mode == self.VIEW_CASCADE
+                    and hasattr(self, "cascade")):
+                self.cascade.collapse_parents()
             self.preview.show_video(path)
         elif kind == "audio":
             self.preview.show_audio(path)
@@ -4343,6 +4403,9 @@ class Explorer(QMainWindow):
             self._cascade_auto_closed = True
         elif mode != self.VIEW_CASCADE:
             self._cascade_auto_closed = False
+            # 离开级联就把收起的列还原，下次进来还是正常多列
+            if hasattr(self, "cascade"):
+                self.cascade.expand_parents()
         self._sync_view_buttons()
 
         self.list_table.setColumnHidden(1, mode != self.VIEW_DETAIL)

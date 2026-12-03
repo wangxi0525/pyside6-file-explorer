@@ -93,6 +93,43 @@ def main() -> int:
     pump(600)
     check("关双栏后三角回来", btn.isVisible())
 
+    # ---------- 级联：预览视频时把前面几级收成小三角 ----------
+    sub = os.path.join(tmp, "一级")
+    sub2 = os.path.join(sub, "二级")
+    os.makedirs(sub2, exist_ok=True)
+    mp4 = os.path.join(sub2, "演示.mp4")
+    with open(mp4, "w") as f:
+        f.write("fake")
+
+    win.set_view(win.VIEW_CASCADE)
+    pump(600)
+    c = win.cascade
+    c._expand(0, sub)
+    pump(300)
+    c._expand(1, sub2)
+    pump(400)
+    check("级联展开出 3 列", len(c._boxes) == 3, str(len(c._boxes)))
+    check("展开状态下没有三角", not c._parents_hidden and not c._edge.isVisible())
+
+    win._on_cascade_selection(mp4)      # 相当于在最后一级选中视频
+    pump(1200)
+    check("预览视频时前面几级自动收起", c._parents_hidden)
+    check("只剩最后一级可见",
+          c._boxes[-1].isVisible()
+          and not any(b.isVisible() for b in c._boxes[:-1]))
+    check("左侧出现小三角", c._edge.isVisible())
+    check("小三角朝右（表示可展开）", c._edge._collapsed)
+
+    c._edge.click()
+    pump(600)
+    check("点三角后前面几级恢复",
+          not c._parents_hidden and all(b.isVisible() for b in c._boxes))
+    check("恢复后三角消失", not c._edge.isVisible())
+
+    win.set_view(win.VIEW_DETAIL)
+    pump(500)
+    check("切走视图后仍保持展开", not c._parents_hidden)
+
     win.close()
     print("\n结果：", "全部通过" if not FAILED else f"{len(FAILED)} 项失败 -> {FAILED}")
     sys.stdout.flush()
