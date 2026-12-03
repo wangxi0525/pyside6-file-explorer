@@ -1,0 +1,103 @@
+# -*- coding: utf-8 -*-
+"""列表折叠小三角测试
+
+    python test_collapse.py
+
+覆盖：三角按钮存在且贴在列表/预览交界、点击收起列表、再点恢复、
+收起后导航不会把列表挤回来、双栏打开时三角自动隐藏。
+"""
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import test_support  # noqa: E402,F401  测试配置隔离，必须在导入 main_window 之前
+
+from PySide6.QtCore import QEventLoop, QTimer  # noqa: E402
+from PySide6.QtGui import QFont  # noqa: E402
+from PySide6.QtWidgets import QApplication  # noqa: E402
+
+FAILED: list[str] = []
+
+
+def check(name: str, ok: bool, extra: str = "") -> None:
+    print(f"[{'PASS' if ok else 'FAIL'}] {name} {extra}")
+    if not ok:
+        FAILED.append(name)
+
+
+def pump(ms: int = 200) -> None:
+    loop = QEventLoop()
+    QTimer.singleShot(ms, loop.quit)
+    loop.exec()
+
+
+def main() -> int:
+    app = QApplication([])
+    app.setFont(QFont("Microsoft YaHei UI", 9))
+    from main_window import Explorer  # noqa: E402
+
+    tmp = tempfile.mkdtemp(prefix="qtcollapse_")
+    for i in range(8):
+        with open(os.path.join(tmp, f"{i:02d}.示例文件示例文件示例文件.flv"), "w") as f:
+            f.write("x")
+
+    win = Explorer()
+    win.resize(1200, 760)
+    win.show()
+    pump(700)
+    win.navigate(tmp)
+    pump(500)
+
+    btn = win.collapse_btn
+    sizes = win.splitter.sizes()
+    check("小三角存在且可见", btn.isVisible())
+    check("三角贴在列表/预览交界",
+          abs(btn.geometry().center().x() - (sizes[0] + sizes[1])) <= 12,
+          f"btn_x={btn.geometry().center().x()} edge={sizes[0] + sizes[1]}")
+    check("三角在竖直方向居中",
+          abs(btn.geometry().center().y() - win.centralWidget().height() // 2) <= 20,
+          f"y={btn.geometry().center().y()}")
+
+    # 收起
+    btn.click()
+    pump(400)
+    check("点击后列表收起", not win.stack.isVisible())
+    check("收起后列表宽度为 0", win.splitter.sizes()[1] == 0, str(win.splitter.sizes()))
+    check("收起后侧栏宽度不变", abs(win.splitter.sizes()[0] - sizes[0]) <= 8,
+          f"{sizes[0]} -> {win.splitter.sizes()[0]}")
+    check("收起后三角方向变为展开", btn._collapsed)
+
+    # 收起状态下导航：列表不该被挤回来
+    win.navigate(os.path.dirname(tmp))
+    pump(400)
+    check("收起状态下导航仍保持收起", not win.stack.isVisible())
+
+    # 展开
+    btn.click()
+    pump(500)
+    check("再次点击恢复列表", win.stack.isVisible())
+    check("恢复后宽度接近收起前",
+          abs(win.splitter.sizes()[1] - sizes[1]) <= 40,
+          f"{sizes[1]} -> {win.splitter.sizes()[1]}")
+    check("恢复后三角方向变回收起", not btn._collapsed)
+
+    # 双栏打开时三角应该躲起来（空间给双栏）
+    win.set_dual(True)
+    pump(600)
+    check("开双栏后三角隐藏", not btn.isVisible())
+    win.set_dual(False)
+    pump(600)
+    check("关双栏后三角回来", btn.isVisible())
+
+    win.close()
+    print("\n结果：", "全部通过" if not FAILED else f"{len(FAILED)} 项失败 -> {FAILED}")
+    sys.stdout.flush()
+    os._exit(1 if FAILED else 0)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

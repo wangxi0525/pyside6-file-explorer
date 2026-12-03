@@ -16,7 +16,7 @@ from PySide6.QtGui import (QAction, QActionGroup, QBrush, QColor, QDesktopServic
                            QPalette,
                            QDrag, QDragEnterEvent, QDropEvent, QFont, QFontMetrics,
                            QGuiApplication, QCursor,
-                           QKeySequence, QIcon, QPainter, QPen, QPixmap)
+                           QKeySequence, QIcon, QPainter, QPainterPath, QPen, QPixmap)
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QComboBox, QDialog, QDialogButtonBox,
     QCheckBox, QFileDialog, QFileSystemModel, QFrame, QHBoxLayout, QHeaderView,
@@ -1024,6 +1024,64 @@ class FullscreenVideo(QWidget):
         self.unsetCursor()
         self.closed.emit()
         super().closeEvent(event)
+
+
+class EdgeTriangle(QToolButton):
+    """列表与预览之间的折叠把手：一个小三角。
+
+    列表被预览挤窄时，点它可以整块收起来（只剩这条三角），再点又展开。
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(14, 56)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("收起 / 展开文件列表")
+        self._collapsed = False
+        self._hover = False
+        self.setStyleSheet("QToolButton{border:none;background:transparent;}")
+
+    def set_collapsed(self, collapsed: bool) -> None:
+        if collapsed != self._collapsed:
+            self._collapsed = collapsed
+            self.setToolTip("展开文件列表" if collapsed else "收起文件列表")
+            self.update()
+
+    def enterEvent(self, event):  # noqa: N802 (Qt API)
+        self._hover = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):  # noqa: N802 (Qt API)
+        self._hover = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):  # noqa: N802 (Qt API)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        r = self.rect()
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(90, 104, 130, 70 if self._hover else 40))
+        p.drawRoundedRect(r.adjusted(1, 1, -1, -1), 6, 6)
+
+        # 三角形：收起时朝右(展开)，展开时朝左(收起)
+        cy = r.center().y()
+        s = 5.0
+        path = QPainterPath()
+        if self._collapsed:
+            path.moveTo(r.center().x() - s * 0.6, cy - s)
+            path.lineTo(r.center().x() + s * 0.9, cy)
+            path.lineTo(r.center().x() - s * 0.6, cy + s)
+        else:
+            path.moveTo(r.center().x() + s * 0.6, cy - s)
+            path.lineTo(r.center().x() - s * 0.9, cy)
+            path.lineTo(r.center().x() + s * 0.6, cy + s)
+        path.closeSubpath()
+        # 三角本身要够深：浅色主题下浅灰几乎看不见
+        p.setBrush(QColor(58, 72, 96, 245 if self._hover else 215))
+        p.drawPath(path)
+        p.end()
 
 
 class PreviewPane(QFrame):
@@ -2830,6 +2888,14 @@ class Explorer(QMainWindow):
         self.splitter.addWidget(self.stack)
         self.splitter.addWidget(self.preview)
 
+        # 列表/预览之间的折叠把手：列表被挤窄时可以整块收起来
+        self.collapse_btn = EdgeTriangle(self.centralWidget())
+        self.collapse_btn.clicked.connect(self.toggle_list_collapsed)
+        self.stack.setMinimumWidth(0)          # 不设的话 setSizes 压不到 0
+        self.splitter.setChildrenCollapsible(True)
+        self.splitter.splitterMoved.connect(lambda *_: self._place_collapse_btn())
+        self._list_w = 0
+
         # 双栏模式的右窗格：和预览窗格抢同一个位置，同一时间只显示其中一个
         self.dual = DualPane(self)
         self.dual.closed.connect(self.toggle_dual)
@@ -3266,6 +3332,7 @@ class Explorer(QMainWindow):
             self.preview_toggle.setVisible(not self.dual.isVisible())
         except AttributeError:
             pass
+        self._place_collapse_btn()      # 双栏占据右侧时，折叠三角要躲起来
 
     def _sync_dual_button(self):
         """工具栏双栏按钮的高亮（跟随主题）。"""
@@ -3327,6 +3394,7 @@ class Explorer(QMainWindow):
         self.preview_enabled = not self.preview_enabled
         self.preview.setVisible(self.preview_enabled)
         self._sync_preview_toggle()
+        self._place_collapse_btn()
         if self.preview_enabled:
             sel = self.selected_paths()
             self.request_preview(sel[0] if sel else self.cwd, force=True)
@@ -3354,6 +3422,51 @@ class Explorer(QMainWindow):
         btn.raise_()
         self._place_preview_toggle()
 
+    def toggle_list_collapsed(self) -> None:
+        """把文件列表整块收起 / 展开（空间让给预览，侧栏宽度不动）。"""
+        sizes = self.splitter.sizes()
+        if len(sizes) < 3:
+            return
+        total = sum(sizes) or self.splitter.width()
+        tail = [0] * (len(sizes) - 3)
+
+        if self.stack.isVisible():
+            self._list_w = sizes[1] or 420
+            self._sidebar_w = sizes[0]
+            self.stack.hide()
+            self.collapse_btn.set_collapsed(True)
+            self.splitter.setSizes([self._sidebar_w, 0,
+                                    max(60, total - self._sidebar_w)] + tail)
+        else:
+            self.stack.show()
+            self.collapse_btn.set_collapsed(False)
+            s0 = getattr(self, "_sidebar_w", sizes[0]) or sizes[0]
+            s1 = self._list_w or 420
+            self.splitter.setSizes([s0, s1, max(60, total - s0 - s1)] + tail)
+        self._place_collapse_btn()
+
+    def _place_collapse_btn(self) -> None:
+        """把小三角贴在"列表 | 预览"那条缝上，竖直居中。"""
+        btn = getattr(self, "collapse_btn", None)
+        cw = self.centralWidget()
+        if btn is None or cw is None:
+            return
+        if btn.parent() is not cw:
+            # 建它的时候 centralWidget 还没设好，parent 会是 None（变成独立窗口）
+            btn.setParent(cw)
+
+        sizes = self.splitter.sizes()
+        dual_w = sizes[3] if len(sizes) > 3 else 0
+        show = (self.preview.isVisible() and dual_w <= 1
+                and self.splitter.count() >= 3)
+
+        # 先摆位置再决定显示，避免"先返回、位置停在 (0,0)"
+        x = (sizes[0] + sizes[1] - btn.width() // 2) if len(sizes) >= 3 else 0
+        btn.move(max(0, x), max(0, (cw.height() - btn.height()) // 2))
+        btn.setVisible(show)
+        if show:
+            btn.raise_()
+
     def _place_preview_toggle(self):
         btn = getattr(self, "preview_toggle", None)
         cw = self.centralWidget()
@@ -3368,6 +3481,7 @@ class Explorer(QMainWindow):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._place_preview_toggle()
+        self._place_collapse_btn()
         self._refit_preview_on_resize()
 
     def _refit_preview_on_resize(self) -> None:
@@ -3940,6 +4054,7 @@ class Explorer(QMainWindow):
                 self.preview.show_placeholder()
             # 条目换了，预览宽度要按新列表重算
             self._fit_preview_width()
+        self._place_collapse_btn()      # 分栏宽度变了，三角跟着挪
 
     def go_back(self):
         p = self.history.back()
