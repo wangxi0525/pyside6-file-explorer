@@ -2409,8 +2409,9 @@ class CascadeView(QWidget):
         return box.width() or int(box.property("natural_w") or self.COL_MIN)
 
     def natural_total_width(self) -> int:
-        """所有列按自然宽度加起来要多少。"""
-        return sum(int(b.property("natural_w") or self.COL_MIN) for b in self._boxes)
+        """**当前可见**的列按自然宽度加起来要多少（收起时只算最后一级）。"""
+        return sum(int(b.property("natural_w") or self.COL_MIN)
+                   for b in self._boxes if b.isVisible())
 
     def _fit_all_widths(self) -> None:
         """让**所有列**都完整露出来：宽度按可用空间均分，下限 110px。"""
@@ -3285,7 +3286,9 @@ class Explorer(QMainWindow):
         # 级联模式下：完全不调宽度。只在显示前把预览"上锁"到当前宽度，
         # 免得视频面板一挂上去把预览撑宽、再被弹回来（就是那下闪现）
         if self.view_mode == self.VIEW_CASCADE and hasattr(self, "preview"):
-            self.preview.setMaximumWidth(max(200, self.preview.width()))
+            # 显示之前就把预览宽度算好并锁死：既不撑宽（无闪现），
+            # 也给列留出足够空间（不会把第一列挤成一条缝）
+            self._prelock_cascade_preview()
         ext = os.path.splitext(path)[1].lower()
         if ext in IMAGE_EXTS:
             self.preview.show_image(path)
@@ -3347,7 +3350,11 @@ class Explorer(QMainWindow):
         用户拖过分隔条后，本次会话内不再自动调预览宽度——
         否则刚拖到合眼缘的宽度，随便点一下文件就被改回去，很恼人。
         """
-        if index == 1 and not self.dual.isVisible():   # 0=侧栏|内容，1=内容|预览
+        # 判断"双栏是否开着"要看 splitter 里那一格的实际宽度：
+        # dual.width() 即使收起也可能是旧值，isVisible() 更是常为 True
+        sizes = self.splitter.sizes() if hasattr(self, "splitter") else []
+        dual_w = sizes[3] if len(sizes) > 3 else 0
+        if index == 1 and dual_w <= 1:                # 0=侧栏|内容，1=内容|预览
             self._preview_manual = True
         # 用户自己拖过：解除级联给预览设的上限，别跟人较劲
         if not getattr(self, "_cascade_toggling", False) and hasattr(self, "preview"):
@@ -4540,6 +4547,7 @@ class Explorer(QMainWindow):
             if hasattr(self, "cascade"):
                 self.cascade.expand_parents()
             self.preview.setMaximumWidth(16777215)
+            self._preview_manual = False
         self._sync_view_buttons()
 
         self.list_table.setColumnHidden(1, mode != self.VIEW_DETAIL)
@@ -4979,6 +4987,27 @@ class Explorer(QMainWindow):
         self._update_nav_buttons()
         self._sync_side_selection(path)
 
+    def _prelock_cascade_preview(self) -> None:
+        """级联里开预览前先定宽：按"列要多宽"倒推出预览能占多少，然后锁死。
+
+        先锁再显示，所以不会出现"撑宽→弹回"的闪现；列也不会被挤成一条缝。
+        """
+        sizes = self.splitter.sizes()
+        if len(sizes) < 3:
+            return
+        total = sum(sizes) or self.centralWidget().width()
+        need = self.cascade.natural_total_width()
+        floor = max(200, self.preview.minimumWidth())
+        want = max(floor, total - sizes[0] - need - 8)
+        # 级联里宽度说了算的是这里，先关掉"按内容自动定宽"，否则刚设好就被改回去
+        self._preview_manual = True
+        self._cascade_toggling = True
+        self.preview.setMaximumWidth(want)
+        self.splitter.setSizes([sizes[0], max(120, total - sizes[0] - want), want]
+                               + [0] * (len(sizes) - 3))
+        self._cascade_toggling = False
+        QTimer.singleShot(0, self.cascade.keep_natural)
+
     def _fit_cascade_preview(self) -> None:
         """级联里选中媒体后：把预览**只压不放**到一个刚好放得下所有列的宽度。
 
@@ -5073,6 +5102,11 @@ class Explorer(QMainWindow):
         # 也是收起后再点文件又变窄的原因
         if self.view_mode != self.VIEW_CASCADE:
             self._fit_preview_width(path)
+        else:
+            # 最后再统一收口：等预览真正显示出来后再按"列要多宽"定一次预览宽度。
+            # 放在最后 + 两次触发，避免被别处的自动宽度覆盖
+            self._prelock_cascade_preview()
+            QTimer.singleShot(60, self._prelock_cascade_preview)
 
     def _cascade_context_menu(self, global_pos):
         sel = self.cascade.selected_paths()
