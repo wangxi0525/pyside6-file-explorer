@@ -3266,9 +3266,10 @@ class Explorer(QMainWindow):
         """按类型选预览方式：图片 / 视频 / 音频 / 文本 / 普通文件信息。"""
         # 先按类型把窗格宽度调到位，再渲染内容（媒体/文本要更宽）
         self._fit_preview_width(path)
-        # 预览变宽会把级联的列挤窄，这里再把列宽拉回自然值
+        # 级联模式下：先保住列宽（不压缩），再把预览压到刚好的宽度，
+        # 免得列被横向滚动推到看不见
         if self.view_mode == self.VIEW_CASCADE and hasattr(self, "cascade"):
-            QTimer.singleShot(0, self.cascade.keep_natural)
+            QTimer.singleShot(0, self._fit_cascade_preview)
         ext = os.path.splitext(path)[1].lower()
         if ext in IMAGE_EXTS:
             self.preview.show_image(path)
@@ -4955,6 +4956,31 @@ class Explorer(QMainWindow):
         self._update_crumbs()
         self._update_nav_buttons()
         self._sync_side_selection(path)
+
+    def _fit_cascade_preview(self) -> None:
+        """级联里选中媒体后：列宽保持自然值，宽度不够就压缩预览来让位。"""
+        if not self.preview_enabled or self.view_mode != self.VIEW_CASCADE:
+            return
+        sizes = self.splitter.sizes()
+        if len(sizes) < 3:
+            return
+        total = sum(sizes) or self.centralWidget().width()
+        need = self.cascade.natural_total_width()
+        cur_cascade = total - sizes[0] - sizes[2]
+        if need <= cur_cascade:              # 现在的位置就放得下，不用动预览
+            self.cascade.keep_natural()
+            return
+        preview_w = max(200, total - sizes[0] - need)   # 压到刚好够，最少留 200
+        if preview_w >= sizes[2]:
+            self.cascade.keep_natural()
+            return
+        if not self._preview_w_before_expand:
+            self._preview_w_before_expand = sizes[2]
+        self._cascade_toggling = True
+        self.splitter.setSizes([sizes[0], max(160, total - sizes[0] - preview_w),
+                                preview_w] + [0] * (len(sizes) - 3))
+        self._cascade_toggling = False
+        QTimer.singleShot(0, self.cascade.keep_natural)
 
     def _on_cascade_parents_toggled(self, collapsed: bool) -> None:
         """展开前面几级时压缩预览宽度，让所有级都露出来；收起时再还回去。"""
