@@ -2905,7 +2905,6 @@ class Explorer(QMainWindow):
         self.path_edit.setMinimumWidth(220)
         self.path_edit.returnPressed.connect(self._commit_path_edit)
         self.path_edit.installEventFilter(self)
-        nl.addStretch(1)
 
         self.search = QLineEdit()
         self.search.setPlaceholderText("🔍  在当前目录中搜索")
@@ -2947,6 +2946,9 @@ class Explorer(QMainWindow):
 
         menu_btn = self._nav_btn("menu", "主菜单", self.show_main_menu)
         nl.addWidget(menu_btn)
+
+        # 搜索框和视图按钮排在导航按钮后面（靠左），右边留空
+        nl.addStretch(1)
 
         # 面包屑
         crumb = QFrame()
