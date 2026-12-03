@@ -2829,7 +2829,8 @@ class Explorer(QMainWindow):
         self._preview_wide = False      # 当前是不是"要看清内容"的宽预览（媒体/文本）
         self._cascade_auto_closed = False
         self._cascade_toggling = False
-        self._preview_w_before_expand = 0   # 展开前预览的宽度，收起时还原      # 正在联动压缩/恢复预览，避免回调打转   # 级联里预览是"被自动收起"的，选中媒体时可自动再开
+        self._preview_w_before_expand = 0   # 展开前预览的宽度，收起时还原
+        self._cascade_fit_done = False      # 本次进级联是否已经调过一次预览宽度      # 正在联动压缩/恢复预览，避免回调打转   # 级联里预览是"被自动收起"的，选中媒体时可自动再开
         self._advancing = False             # 正在自动切下一个媒体（防重入）
         self._press_pos = None          # 拖拽起点的按下位置
         self._hl_item = None            # 拖动经过时高亮的目标行
@@ -3264,12 +3265,14 @@ class Explorer(QMainWindow):
 
     def _dispatch_preview(self, path: str):
         """按类型选预览方式：图片 / 视频 / 音频 / 文本 / 普通文件信息。"""
-        # 先按类型把窗格宽度调到位，再渲染内容（媒体/文本要更宽）
-        self._fit_preview_width(path)
-        # 级联模式下：先保住列宽（不压缩），再把预览压到刚好的宽度，
-        # 免得列被横向滚动推到看不见
+        # 先按类型把窗格宽度调到位，再渲染内容（媒体/文本要更宽）。
+        # 级联模式下**完全不碰**分隔条：每点一个文件就调一次宽度，
+        # 窗口会一缩一放像抽搐，用户要的是"点了就播，别动我的版面"
+        if self.view_mode != self.VIEW_CASCADE:
+            self._fit_preview_width(path)
+        # 级联模式下只保证列宽不被压缩，分隔条位置交给用户自己掌握
         if self.view_mode == self.VIEW_CASCADE and hasattr(self, "cascade"):
-            QTimer.singleShot(0, self._fit_cascade_preview)
+            QTimer.singleShot(0, self.cascade.keep_natural)
         ext = os.path.splitext(path)[1].lower()
         if ext in IMAGE_EXTS:
             self.preview.show_image(path)
@@ -4508,6 +4511,7 @@ class Explorer(QMainWindow):
         self.view_mode = mode
         # 级联视图横着要摆好几列，预览窗格默认收起，把宽度让给列表。
         # 用户进来后仍可点右下角按钮或按 F12 手动打开。
+        self._cascade_fit_done = False      # 每次进级联重新算一次
         if mode == self.VIEW_CASCADE and self.preview_enabled:
             self.toggle_preview()
             # 记一笔"这是自动收起的"：之后在级联里选中视频/音频/文本，
@@ -4958,8 +4962,15 @@ class Explorer(QMainWindow):
         self._sync_side_selection(path)
 
     def _fit_cascade_preview(self) -> None:
-        """级联里选中媒体后：列宽保持自然值，宽度不够就压缩预览来让位。"""
+        """级联里选中媒体后：列宽保持自然值，宽度不够就压缩预览来让位。
+
+        只在**进入级联后第一次**选中媒体时调一次，之后不再动分隔条——
+        否则每点一个文件预览就一缩一放，窗口看着像在抽搐。
+        """
         if not self.preview_enabled or self.view_mode != self.VIEW_CASCADE:
+            return
+        if self._cascade_fit_done:
+            self.cascade.keep_natural()
             return
         sizes = self.splitter.sizes()
         if len(sizes) < 3:
@@ -4968,10 +4979,12 @@ class Explorer(QMainWindow):
         need = self.cascade.natural_total_width()
         cur_cascade = total - sizes[0] - sizes[2]
         if need <= cur_cascade:              # 现在的位置就放得下，不用动预览
+            self._cascade_fit_done = True
             self.cascade.keep_natural()
             return
         preview_w = max(200, total - sizes[0] - need)   # 压到刚好够，最少留 200
         if preview_w >= sizes[2]:
+            self._cascade_fit_done = True
             self.cascade.keep_natural()
             return
         if not self._preview_w_before_expand:
@@ -4980,6 +4993,7 @@ class Explorer(QMainWindow):
         self.splitter.setSizes([sizes[0], max(160, total - sizes[0] - preview_w),
                                 preview_w] + [0] * (len(sizes) - 3))
         self._cascade_toggling = False
+        self._cascade_fit_done = True
         QTimer.singleShot(0, self.cascade.keep_natural)
 
     def _on_cascade_parents_toggled(self, collapsed: bool) -> None:
