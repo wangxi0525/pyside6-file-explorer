@@ -2898,12 +2898,14 @@ class Explorer(QMainWindow):
         self.btn_theme.clicked.connect(self.toggle_theme)
         nl.addWidget(self.btn_theme)
 
+        # 地址框不再放工具栏（和下面的面包屑重复），挪到面包屑那一行，
+        # 平时藏起来，点面包屑或 Ctrl+L 时才变成可编辑输入框
         self.path_edit = QLineEdit()
         self.path_edit.setPlaceholderText("输入路径后回车")
         self.path_edit.setMinimumWidth(220)
-        self.path_edit.returnPressed.connect(
-            lambda: self.navigate(self.path_edit.text().strip()))
-        nl.addWidget(self.path_edit, 1)
+        self.path_edit.returnPressed.connect(self._commit_path_edit)
+        self.path_edit.installEventFilter(self)
+        nl.addStretch(1)
 
         self.search = QLineEdit()
         self.search.setPlaceholderText("🔍  在当前目录中搜索")
@@ -2953,9 +2955,22 @@ class Explorer(QMainWindow):
         self._crumb_frame = crumb        # 主题切换时要重刷
         cl = QHBoxLayout(crumb)
         cl.setContentsMargins(12, 3, 12, 3)
-        self.crumb_layout = QHBoxLayout()
+        cl.setSpacing(6)
+
+        self.crumb_host = QWidget(crumb)          # 面包屑整体（切换编辑时整块隐藏）
+        self.crumb_layout = QHBoxLayout(self.crumb_host)
+        self.crumb_layout.setContentsMargins(0, 0, 0, 0)
         self.crumb_layout.setSpacing(2)
-        cl.addLayout(self.crumb_layout, 1)
+        cl.addWidget(self.crumb_host, 1)
+
+        self.path_edit.setParent(crumb)
+        self.path_edit.hide()
+        cl.addWidget(self.path_edit, 1)
+        # 点面包屑空白处就能编辑路径（不用再去上面找地址栏）
+        crumb.installEventFilter(self)
+        self.crumb_host.installEventFilter(self)
+        self.crumb_host.setToolTip("点击输入路径")
+
         self.status_label = QLabel("")
         self.status_label.setStyleSheet("color:#78909C;font-size:12px;")
         cl.addWidget(self.status_label)
@@ -4148,7 +4163,7 @@ class Explorer(QMainWindow):
         act("Alt+Right", self.go_forward)
         act("Alt+Up", self.go_up)
         act("F5", self.refresh)
-        act("Ctrl+L", lambda: self.path_edit.setFocus())
+        act("Ctrl+L", self.begin_path_edit)
         act("Ctrl+G", self.dialog_goto)
         act("Ctrl+D", self.dialog_goto)
         act("Ctrl+N", self.action_new_folder)
@@ -5082,6 +5097,25 @@ class Explorer(QMainWindow):
         self._cascade_toggling = False
         QTimer.singleShot(0, self.cascade.keep_natural)
 
+    # ---------------- 路径：面包屑 / 输入框 两种形态
+    def begin_path_edit(self) -> None:
+        """把面包屑切成输入框（Ctrl+L 或点面包屑空白处）。"""
+        self.path_edit.setText(self.cwd)
+        self.crumb_host.hide()
+        self.path_edit.show()
+        self.path_edit.setFocus()
+        self.path_edit.selectAll()
+
+    def end_path_edit(self) -> None:
+        self.path_edit.hide()
+        self.crumb_host.show()
+
+    def _commit_path_edit(self) -> None:
+        text = self.path_edit.text().strip()
+        self.end_path_edit()
+        if text:
+            self.navigate(text)
+
     def _on_cascade_selection(self, path: str):
         if path:
             self.update_status()
@@ -5240,8 +5274,32 @@ class Explorer(QMainWindow):
         super().closeEvent(event)
 
     def eventFilter(self, obj, event):
+        # 事件过滤器装得比较早（面包屑在构造期就会收到事件），
+        # 那时 icon_list 等控件还没建好，属性缺失直接吞掉即可
+        try:
+            return self._event_filter_impl(obj, event)
+        except AttributeError:
+            return False
+
+    def _event_filter_impl(self, obj, event):
+        # 点面包屑 → 变成可编辑的路径输入框
+        if (obj is getattr(self, "_crumb_frame", None)
+                or obj is getattr(self, "crumb_host", None)):
+            if event.type() == QEvent.Type.MouseButtonPress:
+                self.begin_path_edit()
+                return True
+
+        # 地址输入框：Esc 或失焦就退回面包屑形态
+        if obj is getattr(self, "path_edit", None):
+            if event.type() == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
+                self.end_path_edit()
+                return True
+            if event.type() == QEvent.Type.FocusOut and self.path_edit.isVisible():
+                self.end_path_edit()
+
         # 图标视图里按 F2 直接改名
-        if obj is self.icon_list and event.type() == event.Type.KeyPress:
+        # 用 getattr 兜底：面包屑的过滤器装得早，构造期间 icon_list 可能还没建好
+        if obj is getattr(self, "icon_list", None) and event.type() == event.Type.KeyPress:
             if event.key() == Qt.Key.Key_F2:
                 self.action_rename()
                 return True
