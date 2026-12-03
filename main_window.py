@@ -2270,6 +2270,7 @@ class CascadeView(QWidget):
     COL_PAD = 46             # 图标 + 左右内边距 + 竖向滚动条
     COVER = 0.9              # 列宽要能容下 90% 的条目名
 
+    parents_visibility_changed = Signal(bool)   # 前面几级 收起(True)/展开(False)
     path_changed = Signal(str)        # 最右列目录发生变化
     selection_changed = Signal(str)   # 选中项变化（空串表示没有选中）
     open_file = Signal(str)           # 双击文件交给外部打开
@@ -2281,6 +2282,12 @@ class CascadeView(QWidget):
         self._paths: list[str] = []
         self._active = -1
         self.keep_natural_mode = False    # 选了媒体之后：列宽不再被压缩
+        self._parents_hidden = False      # 前面几级是否收起来了
+
+        # 收起前面几级的小三角（贴在最后一列右缘）
+        self._edge = EdgeTriangle(self)
+        self._edge.clicked.connect(self.toggle_parents)
+        self._edge.hide()
         self._c = THEMES["light"]
         self.show_hidden = False
         self.sort_key = "name"      # 由 Explorer 同步过来，和主视图保持一致
@@ -2373,7 +2380,54 @@ class CascadeView(QWidget):
             box.setFixedWidth(int(box.property("natural_w") or self.COL_MIN))
         self._sync_inner_width()
         self._repaint_all()
+        self._place_edge()
         QTimer.singleShot(0, self._scroll_to_end)
+
+    # ---------------- 收起前面几级（只保留最后一级）
+    def collapse_parents(self) -> None:
+        if len(self._boxes) <= 1 or self._parents_hidden:
+            return
+        for box in self._boxes[:-1]:
+            box.hide()
+        self._parents_hidden = True
+        last = self._boxes[-1]
+        last.setFixedWidth(int(last.property("natural_w") or self.COL_MIN))
+        self._sync_inner_width()
+        self._repaint_all()
+        self._place_edge()
+        self.parents_visibility_changed.emit(True)
+
+    def expand_parents(self) -> None:
+        if not self._parents_hidden:
+            return
+        for box in self._boxes:
+            box.show()
+        self._parents_hidden = False
+        self._fit_all_widths()
+        self._repaint_all()
+        self._place_edge()
+        self._place_edge()
+        self.parents_visibility_changed.emit(False)
+
+    def toggle_parents(self) -> None:
+        if self._parents_hidden:
+            self.expand_parents()
+        else:
+            self.collapse_parents()
+
+    def _place_edge(self) -> None:
+        """小三角贴在"最后一列右缘 / 预览左边"，收起态朝右、展开态朝左。"""
+        if len(self._boxes) <= 1 or not self.isVisible():
+            self._edge.hide()
+            return
+        self._edge.set_collapsed(self._parents_hidden)
+        x = max(2, self._scroll.viewport().width() - self._edge.width())
+        old_geo = self._edge.geometry()
+        self._edge.move(x, max(0, (self.height() - self._edge.height()) // 2))
+        self._edge.show()
+        self._edge.raise_()
+        if old_geo != self._edge.geometry():
+            self.update(old_geo)
 
     def refit(self) -> None:
         """外部宽度变了（预览变宽/变窄）之后重新铺一遍，保证所有列都完整可见。"""
@@ -2381,6 +2435,7 @@ class CascadeView(QWidget):
             return
         self._fit_all_widths()
         self._repaint_all()
+        self._place_edge()
 
     def last_column_width(self) -> int:
         if not self._boxes:
@@ -2489,7 +2544,7 @@ class CascadeView(QWidget):
     def resizeEvent(self, event):  # noqa: N802 (Qt API)
         super().resizeEvent(event)
         # 选中过媒体：列宽按自然值摆，宁可横向滚动也不压缩
-        if self.keep_natural_mode and self._boxes:
+        if self.keep_natural_mode and self._boxes and not self._parents_hidden:
             for box in self._boxes:
                 box.setFixedWidth(int(box.property("natural_w") or self.COL_MIN))
             self._sync_inner_width()
@@ -2564,6 +2619,7 @@ class CascadeView(QWidget):
         self._paths.append(path)
         self._active = idx + 1
         self._rebalance(scroll=True)
+        self._place_edge()
         self.path_changed.emit(path)
         self.selection_changed.emit(path)   # 预览跟着显示这个文件夹
 
@@ -2976,6 +3032,8 @@ class Explorer(QMainWindow):
         self.cascade = CascadeView()
         self.cascade.path_changed.connect(self._on_cascade_path)
         self.cascade.selection_changed.connect(self._on_cascade_selection)
+        self.cascade.parents_visibility_changed.connect(
+            self._on_cascade_parents_toggled)
         self.cascade.open_file.connect(open_in_explorer)
         self.cascade.context_menu_handler = self._cascade_context_menu
         self.cascade.move_handler = self.move_paths
@@ -3595,8 +3653,10 @@ class Explorer(QMainWindow):
 
         sizes = self.splitter.sizes()
         dual_w = sizes[3] if len(sizes) > 3 else 0
+        # 级联视图有自己的收起三角，这个就不要再叠上去
         show = (self.preview.isVisible() and dual_w <= 1
-                and self.splitter.count() >= 3)
+                and self.splitter.count() >= 3
+                and self.view_mode != self.VIEW_CASCADE)
 
         # 先摆位置再决定显示，避免"先返回、位置停在 (0,0)"
         x = (sizes[0] + sizes[1] - btn.width() // 2) if len(sizes) >= 3 else 0
@@ -4965,6 +5025,28 @@ class Explorer(QMainWindow):
                                + [0] * (len(sizes) - 3))
         self._cascade_toggling = False
         QTimer.singleShot(0, self.cascade.keep_natural)
+
+    def _on_cascade_parents_toggled(self, collapsed: bool) -> None:
+        """级联收起/展开前面几级：把省出来的宽度给预览，或者还原。"""
+        if not self.preview_enabled or self.view_mode != self.VIEW_CASCADE:
+            return
+        sizes = self.splitter.sizes()
+        if len(sizes) < 3:
+            return
+        total = sum(sizes) or self.centralWidget().width()
+        tail = [0] * (len(sizes) - 3)
+        if collapsed:
+            last_w = self.cascade.last_column_width() or 300
+            self._cascade_toggling = True
+            self.preview.setMaximumWidth(16777215)
+            self.splitter.setSizes([sizes[0], last_w, max(200, total - sizes[0] - last_w)] + tail)
+            self._cascade_toggling = False
+            QTimer.singleShot(0, self.cascade._place_edge)   # 宽度变了，三角跟着挪
+        else:
+            self._cascade_toggling = True
+            self._prelock_cascade_preview()
+            self._cascade_toggling = False
+            QTimer.singleShot(0, self.cascade.refit)
 
     def _fit_cascade_preview(self) -> None:
         """级联里选中媒体后：把预览**只压不放**到一个刚好放得下所有列的宽度。
