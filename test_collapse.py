@@ -115,7 +115,12 @@ def main() -> int:
 
     win._on_cascade_selection(mp4)      # 相当于在最后一级选中视频
     pump(1200)
-    check("预览视频时前面几级自动收起", c._parents_hidden)
+    check("选中视频不会自动收起前面几级",
+          not c._parents_hidden and all(b.isVisible() for b in c._boxes))
+
+    c._edge.click()                     # 只有点三角才收起
+    pump(700)
+    check("点三角才收起前面几级", c._parents_hidden)
     check("只剩最后一级可见",
           c._boxes[-1].isVisible()
           and not any(b.isVisible() for b in c._boxes[:-1]))

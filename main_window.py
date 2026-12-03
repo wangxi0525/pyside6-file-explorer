@@ -3250,10 +3250,8 @@ class Explorer(QMainWindow):
             return
         kind = preview_kind(path)
         if kind == "video":
-            # 级联模式下看视频：前面几级挤成一条没什么用，收成小三角给画面腾地方
-            if (self.view_mode == self.VIEW_CASCADE
-                    and hasattr(self, "cascade")):
-                self.cascade.collapse_parents()
+            # 注意：这里**不自动收起**前面几级。收放交给用户点小三角决定，
+            # 否则每点一个视频列就跳一下，很烦
             self.preview.show_video(path)
         elif kind == "audio":
             self.preview.show_audio(path)
